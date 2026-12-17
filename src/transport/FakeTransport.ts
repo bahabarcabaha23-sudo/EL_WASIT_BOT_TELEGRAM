@@ -7,10 +7,12 @@ import type {
   BotMessageEvent,
   BotOutgoingMessage,
   BotTransport,
+  ChatHistoryMessage,
   ConnectionStatus,
   InlineButton,
   LogoutResult,
   SendMessageResult,
+  TransportHealthInfo,
   UserProfile,
 } from './BotTransport';
 
@@ -69,11 +71,14 @@ export class FakeTransport implements BotTransport {
   private nextUpdateSeq = 1;
   private nextOrderId = 4100;
   private readonly messageHistory: BotMessageEvent[] = [];
+  private readonly chatHistory: ChatHistoryMessage[] = [];
   private readonly flowContexts = new Map<number, FakeFlowContext>();
   private readonly pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
   private readonly messageListeners = new Set<(event: BotMessageEvent) => void>();
+  private readonly outgoingMessageListeners = new Set<(event: ChatHistoryMessage) => void>();
   private readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
+  private readonly healthListeners = new Set<(info: TransportHealthInfo) => void>();
   private readonly authListeners = new Set<(state: AuthState) => void>();
 
   constructor(options: FakeTransportOptions = {}) {
@@ -126,6 +131,7 @@ export class FakeTransport implements BotTransport {
     for (const listener of this.connectionListeners) {
       listener(status);
     }
+    this.emitHealth();
   }
 
   simulateAuthState(state: AuthState): void {
@@ -259,6 +265,29 @@ export class FakeTransport implements BotTransport {
     return this.connectionStatus;
   }
 
+  getHealthInfo(): TransportHealthInfo {
+    const isConnected = this.connectionStatus === 'connected';
+    return {
+      connectionStatus: this.connectionStatus,
+      updatesReadiness: isConnected ? 'active' : 'idle',
+      isUpdatesActive: isConnected,
+      isBotVerified: true,
+      lastSyncAt: Date.now(),
+    };
+  }
+
+  async syncUpdates(): Promise<void> {
+    this.emitHealth();
+  }
+
+  async reconnectAndSync(): Promise<boolean> {
+    if (this.currentUser) {
+      this.simulateConnectionStatus('connected');
+      return true;
+    }
+    return false;
+  }
+
   getAuthState(): AuthState {
     return this.authState;
   }
@@ -306,6 +335,22 @@ export class FakeTransport implements BotTransport {
 
     const outgoingMessageId = this.nextMessageId++;
     const sentTimestamp = Date.now();
+    const outgoingChatMsg: ChatHistoryMessage = {
+      updateId: `fake-out-${outgoingMessageId}`,
+      messageId: outgoingMessageId,
+      chatId: this.botIdentity.expectedBotId,
+      senderId: this.currentUser?.id ?? 100001,
+      isOutgoing: true,
+      isBotVerified: true,
+      text: message.text,
+      replyToMessageId: message.replyToMessageId,
+      timestamp: sentTimestamp,
+      isEdited: false,
+    };
+    this.chatHistory.push(outgoingChatMsg);
+    for (const listener of this.outgoingMessageListeners) {
+      listener(outgoingChatMsg);
+    }
     this.scheduleCommandResponse(outgoingMessageId, message.text.trim());
 
     return {
@@ -322,6 +367,42 @@ export class FakeTransport implements BotTransport {
         uncertain: false,
         errorCode: 'NOT_CONNECTED',
         errorMessageAr: 'الاتصال غير متاح حالياً. لا يمكن تنفيذ زر البوت.',
+      };
+    }
+
+    const inferredKind =
+      button.kind ??
+      (button.callbackData !== undefined
+        ? 'callback'
+        : button.url !== undefined
+          ? 'url'
+          : button.copyText !== undefined
+            ? 'copy'
+            : 'callback');
+
+    if (inferredKind === 'reply_text') {
+      return this.sendCommand({
+        clientRequestId: `fake-reply-${messageId}-${Date.now()}`,
+        text: button.text,
+        createdAt: Date.now(),
+      });
+    }
+
+    if (inferredKind === 'url') {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'URL_BUTTON_USE_LINK',
+        errorMessageAr: 'هذا زر رابط خارجي؛ يرجى فتحه مباشرة عبر الرابط الآمن.',
+      };
+    }
+
+    if (inferredKind === 'copy') {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'COPY_BUTTON_USE_CLIPBOARD',
+        errorMessageAr: 'هذا زر نسخ نص؛ يرجى استخدام إجراء النسخ المباشر.',
       };
     }
 
@@ -404,6 +485,15 @@ export class FakeTransport implements BotTransport {
     return trustedOnly.slice(-limit);
   }
 
+  async fetchChatHistory(limit = 50): Promise<readonly ChatHistoryMessage[]> {
+    const trusted = this.chatHistory.filter(
+      (item) =>
+        item.chatId === this.botIdentity.expectedBotId &&
+        (item.isOutgoing || this.isTrustedBotMessage(item)),
+    );
+    return trusted.slice(-limit);
+  }
+
   subscribeMessages(listener: (event: BotMessageEvent) => void): () => void {
     this.messageListeners.add(listener);
     return () => {
@@ -411,10 +501,24 @@ export class FakeTransport implements BotTransport {
     };
   }
 
+  subscribeOutgoingMessages(listener: (event: ChatHistoryMessage) => void): () => void {
+    this.outgoingMessageListeners.add(listener);
+    return () => {
+      this.outgoingMessageListeners.delete(listener);
+    };
+  }
+
   subscribeConnection(listener: (status: ConnectionStatus) => void): () => void {
     this.connectionListeners.add(listener);
     return () => {
       this.connectionListeners.delete(listener);
+    };
+  }
+
+  subscribeHealth(listener: (info: TransportHealthInfo) => void): () => void {
+    this.healthListeners.add(listener);
+    return () => {
+      this.healthListeners.delete(listener);
     };
   }
 
@@ -451,12 +555,31 @@ export class FakeTransport implements BotTransport {
       text: partial.text,
       replyToMessageId: partial.replyToMessageId,
       inlineButtons: partial.inlineButtons,
+      replyKeyboard: partial.replyKeyboard,
+      replyKeyboardHide: partial.replyKeyboardHide,
+      replyKeyboardOneTime: partial.replyKeyboardOneTime,
+      replyKeyboardPlaceholder: partial.replyKeyboardPlaceholder,
       timestamp: partial.timestamp ?? Date.now(),
       isEdited: partial.isEdited ?? false,
     };
 
     if (this.isTrustedBotMessage(event)) {
-      this.messageHistory.push(event);
+      const existingMsgIdx = this.messageHistory.findIndex((m) => m.messageId === event.messageId);
+      if (existingMsgIdx >= 0 && event.isEdited) {
+        this.messageHistory[existingMsgIdx] = event;
+      } else if (existingMsgIdx < 0) {
+        this.messageHistory.push(event);
+      }
+
+      const chatItem: ChatHistoryMessage = { ...event, isOutgoing: false };
+      const existingChatIdx = this.chatHistory.findIndex(
+        (m) => m.messageId === event.messageId && !m.isOutgoing,
+      );
+      if (existingChatIdx >= 0 && event.isEdited) {
+        this.chatHistory[existingChatIdx] = chatItem;
+      } else if (existingChatIdx < 0) {
+        this.chatHistory.push(chatItem);
+      }
     }
 
     for (const listener of this.messageListeners) {
@@ -496,8 +619,17 @@ export class FakeTransport implements BotTransport {
     this.clearQrTimer();
     this.flowContexts.clear();
     this.messageListeners.clear();
+    this.outgoingMessageListeners.clear();
     this.connectionListeners.clear();
+    this.healthListeners.clear();
     this.authListeners.clear();
+  }
+
+  private emitHealth(): void {
+    const info = this.getHealthInfo();
+    for (const listener of this.healthListeners) {
+      listener(info);
+    }
   }
 
   private completeFakeSignIn(displayName: string, username: string): void {
@@ -525,13 +657,29 @@ export class FakeTransport implements BotTransport {
       return;
     }
 
+    if (commandText === '/start') {
+      this.schedule(() => {
+        this.injectBotMessage({
+          text: 'مرحباً بك في بوت @MinoAmin_bot! اختر الخدمة من القائمة أو أرسل الرقم والمبلغ مباشرة.',
+          replyToMessageId: outgoingMessageId,
+          replyKeyboard: [
+            [
+              { text: '🎟️ Carte Internet', kind: 'reply_text' },
+              { text: '/balance', kind: 'reply_text' },
+            ],
+          ],
+        });
+      }, delay);
+      return;
+    }
+
     if (commandText === '/balance') {
       this.schedule(() => {
         if (this.scenario === 'unregistered_user') {
           this.injectBotMessage({
             text: 'حسابك غير مسجل بعد في النظام، اختر أحد الخيارات التالية:',
             replyToMessageId: outgoingMessageId,
-            inlineButtons: [[{ text: '📝 التسجيل في البرنامج', callbackData: 'register' }]],
+            inlineButtons: [[{ text: '📝 التسجيل في البرنامج', kind: 'callback', callbackData: 'register' }]],
           });
         } else {
           this.injectBotMessage({

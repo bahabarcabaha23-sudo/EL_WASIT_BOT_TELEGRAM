@@ -2,6 +2,7 @@ import {
   CreditCard,
   History,
   Home,
+  MessageSquare,
   Moon,
   Settings,
   Smartphone,
@@ -17,6 +18,7 @@ const ROUTE_ICONS: Record<AppRoute, typeof Home> = {
   dashboard: Home,
   recharge: Smartphone,
   internet_cards: CreditCard,
+  bot_mirror: MessageSquare,
   history: History,
   settings: Settings,
 };
@@ -44,7 +46,16 @@ export function BrandMark() {
 }
 
 export function AppShell({ children }: { readonly children: ReactNode }) {
-  const { route, setRoute, connectionStatus, theme, setTheme } = useAppContext();
+  const {
+    route,
+    setRoute,
+    connectionStatus,
+    transport,
+    transportHealth,
+    chatSyncState,
+    theme,
+    setTheme,
+  } = useAppContext();
 
   const currentMeta = APP_ROUTES.find((r) => r.id === route) ?? APP_ROUTES[0];
 
@@ -68,20 +79,28 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
           {APP_ROUTES.map((item) => {
             const Icon = ROUTE_ICONS[item.id];
             const isActive = route === item.id;
+            const showUnread = item.id === 'bot_mirror' && chatSyncState.unreadCount > 0 && !isActive;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setRoute(item.id)}
                 aria-current={isActive ? 'page' : undefined}
-                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-2 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   isActive
                     ? 'bg-emerald-700 text-white dark:bg-emerald-600'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{item.labelAr}</span>
+                <span className="inline-flex items-center gap-3">
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{item.labelAr}</span>
+                </span>
+                {showUnread && (
+                  <span className="text-xs font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                    ({chatSyncState.unreadCount})
+                  </span>
+                )}
               </button>
             );
           })}
@@ -106,7 +125,11 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
             </h1>
           </div>
 
-          <ConnectionStatusIndicator status={connectionStatus} />
+          <ConnectionStatusIndicator
+            status={connectionStatus}
+            isSimulated={transport.isSimulated}
+            health={transportHealth}
+          />
 
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton className="lg:hidden" />
@@ -140,7 +163,7 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="التنقل السفلي"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-6 items-center"
       >
         {APP_ROUTES.map((item) => {
           const Icon = ROUTE_ICONS[item.id];
@@ -158,7 +181,9 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
               }`}
             >
               <Icon className="h-5 w-5" aria-hidden="true" />
-              <span className="truncate max-w-full px-1">{item.labelAr}</span>
+              <span className="truncate max-w-full px-0.5">
+                {item.mobileLabelAr ?? item.labelAr}
+              </span>
             </button>
           );
         })}

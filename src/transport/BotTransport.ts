@@ -11,6 +11,15 @@ export type ConnectionStatus =
 
 export type AuthMethod = 'qr' | 'phone';
 
+export interface BotIdentityMismatchInfo {
+  readonly botUsername: string;
+  readonly expectedBotId: number;
+  readonly resolvedBotId: number;
+  readonly peerType: 'user' | 'chat';
+  readonly isBot?: boolean;
+  readonly resolvedUsername?: string | null;
+}
+
 export type AuthState =
   | { readonly kind: 'awaiting_consent' }
   | { readonly kind: 'unauthenticated' }
@@ -30,7 +39,12 @@ export type AuthState =
       readonly errorMessageAr?: string;
     }
   | { readonly kind: 'authenticated'; readonly user: UserProfile }
-  | { readonly kind: 'error'; readonly code: TelegramAuthErrorCode; readonly messageAr: string };
+  | {
+      readonly kind: 'error';
+      readonly code: TelegramAuthErrorCode;
+      readonly messageAr: string;
+      readonly botMismatch?: BotIdentityMismatchInfo;
+    };
 
 export interface BotIdentityConfig {
   readonly expectedBotId: number;
@@ -43,9 +57,29 @@ export interface UserProfile {
   readonly username?: string;
 }
 
+export type BotButtonKind = 'callback' | 'reply_text' | 'url' | 'copy' | 'unsupported';
+
 export interface InlineButton {
   readonly text: string;
+  readonly kind?: BotButtonKind;
   readonly callbackData?: string;
+  readonly url?: string;
+  readonly copyText?: string;
+  readonly requiresPassword?: boolean;
+  readonly unsupportedReasonAr?: string;
+}
+
+export type UpdatesReadiness = 'idle' | 'starting' | 'active' | 'error';
+
+export interface TransportHealthInfo {
+  readonly connectionStatus: ConnectionStatus;
+  readonly updatesReadiness: UpdatesReadiness;
+  readonly isUpdatesActive: boolean;
+  readonly isBotVerified: boolean;
+  readonly lastUpdatesErrorAr?: string;
+  readonly lastReceiveErrorAr?: string;
+  readonly lastReconnectErrorAr?: string;
+  readonly lastSyncAt?: number;
 }
 
 export interface BotOutgoingMessage {
@@ -64,8 +98,16 @@ export interface BotMessageEvent {
   readonly text: string;
   readonly replyToMessageId?: number;
   readonly inlineButtons?: ReadonlyArray<readonly InlineButton[]>;
+  readonly replyKeyboard?: ReadonlyArray<readonly InlineButton[]>;
+  readonly replyKeyboardHide?: boolean;
+  readonly replyKeyboardOneTime?: boolean;
+  readonly replyKeyboardPlaceholder?: string;
   readonly timestamp: number;
   readonly isEdited: boolean;
+}
+
+export interface ChatHistoryMessage extends BotMessageEvent {
+  readonly isOutgoing: boolean;
 }
 
 export type SendMessageResult =
@@ -73,6 +115,9 @@ export type SendMessageResult =
       readonly sent: true;
       readonly messageId: number;
       readonly timestamp: number;
+      readonly callbackAnswerText?: string;
+      readonly callbackAnswerShowAlert?: boolean;
+      readonly callbackAnswerUrl?: string;
     }
   | {
       readonly sent: false;
@@ -92,9 +137,15 @@ export interface BotTransport {
   readonly isSimulated?: boolean;
   initialize?(): Promise<void>;
   getConnectionStatus(): ConnectionStatus;
+  getHealthInfo?(): TransportHealthInfo;
+  subscribeHealth?(listener: (info: TransportHealthInfo) => void): () => void;
+  syncUpdates?(): Promise<void>;
+  reconnectAndSync?(): Promise<boolean>;
   getAuthState(): AuthState;
   getCurrentUser(): UserProfile | null;
   getBotIdentity(): BotIdentityConfig;
+  setExpectedBotId?(botId: number): void;
+  trustResolvedBotId?(botId: number): Promise<void>;
   verifyBotIdentity(resolvedBotId: number): boolean;
   isTrustedBotMessage(event: BotMessageEvent): boolean;
   acceptConsent(): void;
@@ -107,7 +158,9 @@ export interface BotTransport {
   sendCommand(message: BotOutgoingMessage): Promise<SendMessageResult>;
   clickInlineButton(messageId: number, button: InlineButton): Promise<SendMessageResult>;
   fetchRecentBotMessages(limit?: number): Promise<readonly BotMessageEvent[]>;
+  fetchChatHistory?(limit?: number): Promise<readonly ChatHistoryMessage[]>;
   subscribeMessages(listener: (event: BotMessageEvent) => void): () => void;
+  subscribeOutgoingMessages?(listener: (event: ChatHistoryMessage) => void): () => void;
   subscribeConnection(listener: (status: ConnectionStatus) => void): () => void;
   subscribeAuthState(listener: (state: AuthState) => void): () => void;
   logout(): Promise<LogoutResult>;

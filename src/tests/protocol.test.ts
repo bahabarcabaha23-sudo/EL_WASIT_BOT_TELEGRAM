@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { InMemoryLockProvider } from '../domain/deduplication';
 import { OperationManager } from '../domain/operationManager';
 import type { FinancialOperation } from '../domain/types';
-import { matchBotMessageToOperation } from '../protocol/messageMatcher';
+import {
+  matchBotMessageToOperation,
+  normalizeEpochMs,
+} from '../protocol/messageMatcher';
 import { MinoAminProtocolAdapter } from '../protocol/minoAminAdapter';
 import { parseMinoAminReply } from '../protocol/responseParser';
 import { CARTE_INTERNET_CATALOG, FLEXY_QUICK_AMOUNTS } from '../protocol/types';
@@ -117,10 +120,26 @@ describe('@MinoAmin_bot protocol: response parser', () => {
     expect(reply.rawText).toContain('[محجوب لحمايتك]');
   });
 
-  it('parses /balance response and classifies unrecognized messages as unknown without guessing', () => {
+  it('parses diverse /balance response formats and classifies unrecognized messages as unknown without guessing', () => {
     const bal = parseMinoAminReply('رصيدك الحالي: 14500 دج');
     expect(bal.outcome).toBe('balance_info');
     expect(bal.extractedBalance).toBe(14500);
+
+    const balComma = parseMinoAminReply('رصيدك المتاح: 14,500.75 دج');
+    expect(balComma.outcome).toBe('balance_info');
+    expect(balComma.extractedBalance).toBe(14500.75);
+
+    const balArabicDigits = parseMinoAminReply('الرصيد الحالي هو ٩٨٥٠ د.ج');
+    expect(balArabicDigits.outcome).toBe('balance_info');
+    expect(balArabicDigits.extractedBalance).toBe(9850);
+
+    const balFrench = parseMinoAminReply('**Solde actuel** : 3200 DA');
+    expect(balFrench.outcome).toBe('balance_info');
+    expect(balFrench.extractedBalance).toBe(3200);
+
+    const balEnglish = parseMinoAminReply('Available balance: 7500 DZD');
+    expect(balEnglish.outcome).toBe('balance_info');
+    expect(balEnglish.extractedBalance).toBe(7500);
 
     const unknown = parseMinoAminReply('تنبيه إداري عام: سيتم التحديث ليلاً');
     expect(unknown.outcome).toBe('unknown');
@@ -188,6 +207,59 @@ describe('@MinoAmin_bot protocol: 8-level unique message matcher', () => {
     };
     const res = matchBotMessageToOperation(evt, parseMinoAminReply(evt.text), [baseOp, opB]);
     expect(res.kind).toBe('ambiguous');
+  });
+
+  it('does not drop real bot replies when device clock differs from Telegram server clock', () => {
+    const telegramServerSec = 1_760_000_000;
+    const telegramServerMs = telegramServerSec * 1000;
+    expect(normalizeEpochMs(telegramServerSec)).toBe(telegramServerMs);
+    expect(normalizeEpochMs(telegramServerMs)).toBe(telegramServerMs);
+
+    // 1. With outgoingMessageId: device clock is 5 hours ahead of Telegram server time
+    const opWithMsgId: FinancialOperation = {
+      ...baseOp,
+      id: 'op-skew-1',
+      botOrderId: undefined,
+      botReplyMessageIds: [],
+      outgoingMessageId: 700,
+      createdAt: telegramServerMs + 5 * 60 * 60 * 1000,
+      sendAttemptedAt: telegramServerMs + 5 * 60 * 60 * 1000,
+    };
+    const botReplyUnthreaded: BotMessageEvent = {
+      updateId: 'u-skew-1',
+      messageId: 701,
+      chatId: 7549376493,
+      senderId: 7549376493,
+      isBotVerified: true,
+      text: 'تأكيد طلب التعبئة للرقم 0661234567 بمبلغ 200 دج؟',
+      inlineButtons: [[{ text: '✅ تأكيد الطلب', callbackData: 'confirm' }]],
+      timestamp: telegramServerSec, // mixed Unix seconds vs client ms!
+      isEdited: false,
+    };
+    const matchedWithId = matchBotMessageToOperation(
+      botReplyUnthreaded,
+      parseMinoAminReply(botReplyUnthreaded.text, botReplyUnthreaded.inlineButtons),
+      [opWithMsgId],
+    );
+    expect(matchedWithId.kind).toBe('unique');
+
+    // 2. Without outgoingMessageId (send_attempted_unknown): 45 min device skew within tolerance
+    const opNoMsgId: FinancialOperation = {
+      ...baseOp,
+      id: 'op-skew-2',
+      status: 'send_attempted_unknown',
+      outgoingMessageId: undefined,
+      botOrderId: undefined,
+      botReplyMessageIds: [],
+      createdAt: telegramServerMs + 45 * 60 * 1000,
+      sendAttemptedAt: telegramServerMs + 45 * 60 * 1000,
+    };
+    const matchedNoId = matchBotMessageToOperation(
+      botReplyUnthreaded,
+      parseMinoAminReply(botReplyUnthreaded.text, botReplyUnthreaded.inlineButtons),
+      [opNoMsgId],
+    );
+    expect(matchedNoId.kind).toBe('unique');
   });
 });
 
@@ -318,13 +390,46 @@ describe('@MinoAmin_bot end-to-end manager flows', () => {
     hRefund.manager.dispose();
   });
 
-  it('queries /balance on demand without fabricating defaults', async () => {
+  it('queries /balance on demand and distinguishes unrecognized reply from no-reply timeout', async () => {
     const { manager, transport } = createProtocolHarness({ defaultScenario: 'success' });
     const bal = await manager.requestBalance(1000);
     expect(bal.ok).toBe(true);
     if (bal.ok) {
+      expect(bal.status).toBe('success');
       expect(bal.balance).toBe(14500);
     }
+
+    // Inject an unrecognized reply directly to /balance outgoing message
+    const originalSend = transport.sendCommand.bind(transport);
+    transport.sendCommand = async (msg) => {
+      const res = await originalSend(msg);
+      if (res.sent) {
+        setTimeout(() => {
+          transport.injectBotMessage({
+            text: 'خدمة الرصيد قيد الصيانة المؤقتة يرجى المحاولة لاحقاً',
+            replyToMessageId: res.messageId,
+          });
+        }, 10);
+      }
+      return res;
+    };
+    transport.setScenario('timeout');
+    const unrecognized = await manager.requestBalance(500);
+    expect(unrecognized.ok).toBe(false);
+    if (!unrecognized.ok) {
+      expect(unrecognized.status).toBe('unrecognized_reply');
+      expect(unrecognized.rawText).toContain('خدمة الرصيد قيد الصيانة المؤقتة');
+    }
+
+    // True no-reply timeout
+    transport.sendCommand = originalSend;
+    const timedOut = await manager.requestBalance(100);
+    expect(timedOut.ok).toBe(false);
+    if (!timedOut.ok) {
+      expect(timedOut.status).toBe('no_reply_timeout');
+      expect(timedOut.rawText).toBeUndefined();
+    }
+
     transport.dispose();
     manager.dispose();
   });

@@ -59,6 +59,71 @@ function extractAndRedactCardCode(text: string): {
   };
 }
 
+function normalizeNumeralsAndFormatting(input: string): string {
+  const arabicIndicZero = '٠'.charCodeAt(0);
+  const extendedArabicIndicZero = '۰'.charCodeAt(0);
+  let out = '';
+  for (const ch of input) {
+    const code = ch.charCodeAt(0);
+    if (code >= arabicIndicZero && code <= arabicIndicZero + 9) {
+      out += String(code - arabicIndicZero);
+    } else if (code >= extendedArabicIndicZero && code <= extendedArabicIndicZero + 9) {
+      out += String(code - extendedArabicIndicZero);
+    } else {
+      out += ch;
+    }
+  }
+  return out.replace(/[*_`~]/g, '');
+}
+
+function parseFormattedBalanceNumber(rawNum: string): number | undefined {
+  const compact = rawNum.trim().replace(/[\s\u00A0]/g, '');
+  if (!compact) return undefined;
+
+  let normalized = compact;
+  // Handle both thousands commas ("14,500" / "14,500.50") and decimal commas ("14500,50")
+  if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(normalized)) {
+    normalized = normalized.replace(/,/g, '');
+  } else if (/^\d+,\d{1,2}$/.test(normalized)) {
+    normalized = normalized.replace(',', '.');
+  } else {
+    normalized = normalized.replace(/,/g, '');
+  }
+
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function extractBalanceFromReply(text: string): number | undefined {
+  const normalized = normalizeNumeralsAndFormatting(text);
+
+  const labeledPatterns: readonly RegExp[] = [
+    /(?:رصيدك\s*(?:الحالي|المتاح|المتبقي)?|الرصيد\s*(?:الحالي|المتاح|المتبقي)?|رصيد|votre\s+solde(?:\s+est)?|solde(?:\s+actuel)?|available\s+balance|current\s+balance|balance|cr[eé]dit|credit)\s*[:：=\-]?\s*([0-9][0-9\s.,]{0,16})\s*(?:دج|د\.?ج|دينار|DZD|DA)?/i,
+    /(?:رصيدك|الرصيد|solde|balance|cr[eé]dit)[^\n\d]{0,20}([0-9][0-9\s.,]{0,16})\s*(?:دج|د\.?ج|دينار|DZD|DA)/i,
+  ];
+
+  for (const pattern of labeledPatterns) {
+    const match = pattern.exec(normalized);
+    if (match?.[1]) {
+      const value = parseFormattedBalanceNumber(match[1]);
+      if (value !== undefined) {
+        return value;
+      }
+    }
+  }
+
+  // Fallback for currency-tagged lines when balance context exists in the message
+  if (/(?:رصيد|solde|balance|cr[eé]dit|حسابك)/i.test(normalized)) {
+    const currencyMatch =
+      /([0-9][0-9\s.,]{0,16})\s*(?:دج|د\.?ج|دينار(?:\s+جزائري)?|DZD|DA)\b/i.exec(normalized);
+    if (currencyMatch?.[1]) {
+      return parseFormattedBalanceNumber(currencyMatch[1]);
+    }
+  }
+
+  return undefined;
+}
+
 export function parseMinoAminReply(
   rawText: string,
   inlineButtons?: ReadonlyArray<readonly InlineButton[]>,
@@ -230,7 +295,7 @@ export function parseMinoAminReply(
   if (
     text.includes('تجاهل الدين') ||
     text.includes('تسديد الدين') ||
-    text.includes('دين') && text.includes('أوريدو') ||
+    (text.includes('دين') && text.includes('أوريدو')) ||
     buttonTexts.some((t) => t.includes('تجاهل الدين') || t.includes('تسديد الدين'))
   ) {
     return {
@@ -250,9 +315,7 @@ export function parseMinoAminReply(
     };
   }
 
-  if (
-    buttonTexts.some((t) => /\b(ADSL|Fibre|4G)\b/i.test(t))
-  ) {
+  if (buttonTexts.some((t) => /\b(ADSL|Fibre|4G)\b/i.test(t))) {
     return {
       ...common,
       outcome: 'prompt_card_type',
@@ -288,21 +351,15 @@ export function parseMinoAminReply(
     };
   }
 
-  // 6. Balance inquiry response (/balance)
-  const balanceMatch =
-    /(?:رصيدك\s*(?:الحالي)?|الرصيد\s*(?:الحالي)?)\s*[:：]?\s*([0-9]+(?:[.,][0-9]+)?)\s*(?:دج|DZD)?/i.exec(
-      text,
-    );
-  if (balanceMatch?.[1]) {
-    const parsedBalance = Number(balanceMatch[1].replace(',', '.'));
-    if (Number.isFinite(parsedBalance)) {
-      return {
-        ...common,
-        outcome: 'balance_info',
-        extractedBalance: parsedBalance,
-        summaryAr: `رصيدك الحالي لدى البوت: ${parsedBalance} دج`,
-      };
-    }
+  // 6. Balance inquiry response (/balance) — multi-pattern extraction
+  const parsedBalance = extractBalanceFromReply(text);
+  if (parsedBalance !== undefined) {
+    return {
+      ...common,
+      outcome: 'balance_info',
+      extractedBalance: parsedBalance,
+      summaryAr: `رصيدك الحالي لدى البوت: ${parsedBalance} دج`,
+    };
   }
 
   // 7. Strict fallback -> NEVER guess success or failure

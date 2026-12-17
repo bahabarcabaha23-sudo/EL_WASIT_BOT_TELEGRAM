@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Bot,
   CreditCard,
+  MessageSquare,
   RefreshCw,
   ShieldCheck,
   Smartphone,
@@ -29,18 +30,25 @@ export function DashboardPage() {
   const {
     setRoute,
     transport,
+    transportHealth,
     operations,
+    chatMessages,
     connectionStatus,
     authState,
     balanceResult,
     isFetchingBalance,
     refreshBalance,
+    syncBotUpdatesAndHistory,
   } = useAppContext();
   const user = authState.kind === 'authenticated' ? authState.user : transport.getCurrentUser();
   const botIdentity = transport.getBotIdentity();
   const blockingOp = findBlockingUnresolvedOperation(operations);
   const recentOperations = operations.slice(0, 5);
   const isConnected = connectionStatus === 'connected';
+  const updatesHealthError =
+    transportHealth.lastUpdatesErrorAr ??
+    transportHealth.lastReceiveErrorAr ??
+    transportHealth.lastReconnectErrorAr;
 
   return (
     <div className="space-y-6">
@@ -60,6 +68,16 @@ export function DashboardPage() {
           description="يرجى تسجيل الخروج وإعادة ربط حسابك الشخصي للمتابعة بأمان."
           actionLabel="الانتقال إلى الإعدادات"
           onAction={() => setRoute('settings')}
+        />
+      )}
+
+      {updatesHealthError && connectionStatus !== 'session_expired' && (
+        <StateNoticePanel
+          variant="warning"
+          title="خلل في استقبال تحديثات البوت"
+          description={updatesHealthError}
+          actionLabel="إعادة الاتصال والمزامنة"
+          onAction={() => void syncBotUpdatesAndHistory()}
         />
       )}
 
@@ -109,7 +127,11 @@ export function DashboardPage() {
             </span>
           </div>
           <div className="pt-1">
-            <ConnectionStatusIndicator status={connectionStatus} />
+            <ConnectionStatusIndicator
+              status={connectionStatus}
+              isSimulated={transport.isSimulated}
+              health={transportHealth}
+            />
           </div>
         </div>
 
@@ -152,9 +174,16 @@ export function DashboardPage() {
                 </p>
               </div>
             ) : (
-              <p className="text-xs font-medium text-rose-600 dark:text-rose-400 leading-relaxed">
-                {balanceResult.errorMessageAr}
-              </p>
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-rose-600 dark:text-rose-400 leading-relaxed">
+                  {balanceResult.errorMessageAr}
+                </p>
+                {balanceResult.rawText && (
+                  <p className="text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-2 text-slate-800 dark:text-slate-200 whitespace-pre-line break-words">
+                    {balanceResult.rawText}
+                  </p>
+                )}
+              </div>
             )
           ) : (
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
@@ -167,7 +196,7 @@ export function DashboardPage() {
       {/* Primary Services */}
       <section className="space-y-3">
         <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">الخدمات الأساسية</h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <button
             type="button"
             onClick={() => setRoute('recharge')}
@@ -197,6 +226,23 @@ export function DashboardPage() {
               </div>
               <p className="text-sm text-slate-600 dark:text-slate-300">
                 شراء بطاقات ADSL أو Fibre أو 4G عبر أزرار البوت التفاعلية مع حجب الأكواد افتراضياً.
+              </p>
+            </div>
+            <ArrowLeft className="h-5 w-5 text-slate-400 shrink-0" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRoute('bot_mirror')}
+            className="text-right rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 hover:border-emerald-600 dark:hover:border-emerald-500 transition-colors flex items-center justify-between gap-4 cursor-pointer"
+          >
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-semibold text-sm">
+                <MessageSquare className="h-5 w-5" aria-hidden="true" />
+                <span>محادثة البوت المباشرة</span>
+              </div>
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                متابعة جميع رسائل وأزرار البوت ({chatMessages.length} رسالة محفوظة محلياً) في الوقت الفعلي.
               </p>
             </div>
             <ArrowLeft className="h-5 w-5 text-slate-400 shrink-0" aria-hidden="true" />

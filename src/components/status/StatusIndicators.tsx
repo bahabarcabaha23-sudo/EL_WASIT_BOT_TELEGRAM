@@ -9,7 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { OperationStatus } from '../../domain/types';
-import type { ConnectionStatus } from '../../transport/BotTransport';
+import type { ConnectionStatus, TransportHealthInfo } from '../../transport/BotTransport';
 
 export function OperationStatusBadge({ status }: { readonly status: OperationStatus }) {
   switch (status) {
@@ -73,13 +73,27 @@ export function OperationStatusBadge({ status }: { readonly status: OperationSta
   }
 }
 
-export function ConnectionStatusIndicator({ status }: { readonly status: ConnectionStatus }) {
+export function ConnectionStatusIndicator({
+  status,
+  isSimulated,
+  health,
+}: {
+  readonly status: ConnectionStatus;
+  readonly isSimulated?: boolean;
+  readonly health?: TransportHealthInfo;
+}) {
+  const errorDetail =
+    health?.lastUpdatesErrorAr ?? health?.lastReceiveErrorAr ?? health?.lastReconnectErrorAr;
+
   switch (status) {
     case 'connected':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
+        <span
+          title={isSimulated ? 'وضع المحاكاة المحلي' : 'الاتصال واستقبال التحديثات الفورية جاهزان'}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0"
+        >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>متصل (محاكاة)</span>
+          <span>{isSimulated ? 'متصل (محاكاة)' : 'متصل بـ Telegram'}</span>
         </span>
       );
     case 'connecting':
@@ -91,14 +105,20 @@ export function ConnectionStatusIndicator({ status }: { readonly status: Connect
       );
     case 'reconnecting':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
+        <span
+          title={errorDetail}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0"
+        >
           <RefreshCw className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
-          <span>إعادة الاتصال...</span>
+          <span>إعادة الاتصال والمزامنة...</span>
         </span>
       );
     case 'offline':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap shrink-0">
+        <span
+          title={errorDetail}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap shrink-0"
+        >
           <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>غير متصل بالإنترنت</span>
         </span>
@@ -112,9 +132,16 @@ export function ConnectionStatusIndicator({ status }: { readonly status: Connect
       );
     case 'error':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap shrink-0">
+        <span
+          title={errorDetail}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 whitespace-nowrap shrink-0"
+        >
           <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>خطأ في الاتصال</span>
+          <span>
+            {health?.updatesReadiness === 'error'
+              ? 'تعطل استقبال التحديثات'
+              : 'خطأ في الاتصال'}
+          </span>
         </span>
       );
     case 'disconnected':

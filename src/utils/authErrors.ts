@@ -15,6 +15,8 @@ export type TelegramAuthErrorCode =
   | 'NETWORK_ERROR'
   | 'QR_EXPIRED'
   | 'QR_CANCELLED'
+  | 'UPDATES_START_FAILED'
+  | 'UPDATES_LOOP_ERROR'
   | 'UNKNOWN_ERROR';
 
 const ARABIC_AUTH_ERRORS: Record<TelegramAuthErrorCode, string> = {
@@ -34,6 +36,8 @@ const ARABIC_AUTH_ERRORS: Record<TelegramAuthErrorCode, string> = {
   NETWORK_ERROR: 'تعذر الاتصال بخوادم Telegram. تحقق من اتصال الإنترنت وحاول مجدداً.',
   QR_EXPIRED: 'انتهت صلاحية رمز QR. تم أو سيتم تحديث الرمز تلقائياً.',
   QR_CANCELLED: 'تم إلغاء تسجيل الدخول عبر رمز QR.',
+  UPDATES_START_FAILED: 'تعذر بدء استقبال تحديثات Telegram الفورية. يرجى إعادة المحاولة أو مزامنة السجل.',
+  UPDATES_LOOP_ERROR: 'حدث خطأ أثناء استقبال تحديثات Telegram الفورية.',
   UNKNOWN_ERROR: 'حدث خطأ غير متوقع أثناء المصادقة. يرجى المحاولة مجدداً.',
 };
 

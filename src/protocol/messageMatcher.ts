@@ -2,6 +2,29 @@ import type { FinancialOperation } from '../domain/types';
 import type { BotMessageEvent } from '../transport/BotTransport';
 import type { ParsedBotReply } from './types';
 
+/**
+ * Tolerates significant device-vs-Telegram clock drift when outgoingMessageId
+ * is unavailable (e.g. send_attempted_unknown). When message IDs exist,
+ * Telegram's monotonic server messageId ordering is used instead of wall-clock.
+ */
+export const DEFAULT_CLOCK_SKEW_TOLERANCE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Normalizes Unix timestamps into milliseconds.
+ * - Values in [1e9, 1e11) are treated as Unix seconds (Telegram raw TL date) -> * 1000.
+ * - Values >= 1e11 are treated as milliseconds.
+ * - Smaller synthetic values (< 1e9, e.g. unit-test fixtures) are treated as milliseconds as-is.
+ */
+export function normalizeEpochMs(timestamp: number): number {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    return 0;
+  }
+  if (timestamp >= 1_000_000_000 && timestamp < 100_000_000_000) {
+    return Math.round(timestamp * 1000);
+  }
+  return timestamp;
+}
+
 export type MessageMatchResult =
   | { readonly kind: 'none'; readonly matchedLevel: 'none' }
   | {
@@ -21,20 +44,20 @@ export type MessageMatchResult =
     };
 
 /**
- * Matches incoming verified bot messages to active operations using strict 8-level priority:
- * 1. Original outgoing messageId <-> replyToMessageId
- * 2. Linked bot reply chain (replyToMessageId in op.botReplyMessageIds)
+ * Matches incoming verified bot messages to active operations using strict priority:
+ * 1. Original outgoing messageId <-> replyToMessageId (clock-independent)
+ * 2. Linked bot reply chain (replyToMessageId in op.botReplyMessageIds) (clock-independent)
+ * 2b. Edited message updating an already-linked botReplyMessageId (clock-independent)
  * 3. Trusted BOT_ID check (enforced before calling matchBotMessageToOperation)
- * 4. Bot order ID (#{رقم}) across multi-message & delayed admin review sequences
- * 5. Phone number
- * 6. Amount / cardType
- * 7. Service type
- * 8. Timestamp ordering fallback (safe ambiguity guard -> marks all candidates uncertain)
+ * 4. Bot order ID (#{رقم}) across multi-message & delayed admin review sequences (clock-independent)
+ * 5-8. Attribute filtering + Telegram server messageId ordering (preferred)
+ *      or normalized ms timestamp fallback with clock-skew tolerance.
  */
 export function matchBotMessageToOperation(
   event: BotMessageEvent,
   parsed: ParsedBotReply,
   operations: readonly FinancialOperation[],
+  clockSkewToleranceMs: number = DEFAULT_CLOCK_SKEW_TOLERANCE_MS,
 ): MessageMatchResult {
   const activeCandidates = operations.filter(
     (op) =>
@@ -47,7 +70,7 @@ export function matchBotMessageToOperation(
     return { kind: 'none', matchedLevel: 'none' };
   }
 
-  // Level 1: Exact Reply to user's outgoingMessageId
+  // Level 1: Exact Reply to user's outgoingMessageId (independent of device clock)
   if (event.replyToMessageId !== undefined) {
     const outgoingMatches = activeCandidates.filter(
       (op) => op.outgoingMessageId === event.replyToMessageId,
@@ -122,7 +145,7 @@ export function matchBotMessageToOperation(
     }
   }
 
-  // Levels 5-8: Attribute + Timestamp filtering when Reply/OrderId wasn't already linked
+  // Levels 5-8: Attribute + server messageId ordering (preferred) or clock-skew-safe timestamp
   const inferredServiceType =
     parsed.extractedCardType || parsed.sensitiveCardCode
       ? 'internet_card'
@@ -130,11 +153,21 @@ export function matchBotMessageToOperation(
         ? 'recharge'
         : undefined;
 
+  const normalizedEventMs = normalizeEpochMs(event.timestamp);
+
   const narrowed = activeCandidates.filter((op) => {
-    const sentAt = op.sendAttemptedAt ?? op.createdAt;
-    if (event.timestamp < sentAt - 1000) {
-      return false;
+    if (op.outgoingMessageId !== undefined && event.messageId > 0) {
+      // Server messageId ordering is monotonic and immune to client-server clock skew
+      if (event.messageId < op.outgoingMessageId && !op.botReplyMessageIds.includes(event.messageId)) {
+        return false;
+      }
+    } else {
+      const sentAtMs = normalizeEpochMs(op.sendAttemptedAt ?? op.createdAt);
+      if (normalizedEventMs > 0 && sentAtMs > 0 && normalizedEventMs < sentAtMs - clockSkewToleranceMs) {
+        return false;
+      }
     }
+
     if (parsed.extractedPhone && op.phoneNumber && parsed.extractedPhone !== op.phoneNumber) {
       return false;
     }

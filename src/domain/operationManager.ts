@@ -3,7 +3,11 @@ import {
   findCardTypeButton,
   findConfirmOrderButton,
 } from '../protocol/commandBuilder';
-import { matchBotMessageToOperation } from '../protocol/messageMatcher';
+import {
+  DEFAULT_CLOCK_SKEW_TOLERANCE_MS,
+  matchBotMessageToOperation,
+  normalizeEpochMs,
+} from '../protocol/messageMatcher';
 import {
   CARTE_INTERNET_CATALOG,
   type BotProtocolAdapter,
@@ -18,6 +22,7 @@ import type {
   InlineButton,
   SendMessageResult,
 } from '../transport/BotTransport';
+import type { BotChatManager } from './botChatManager';
 import {
   findBlockingUnresolvedOperation,
   findRecentDuplicateWarning,
@@ -34,6 +39,7 @@ export interface OperationManagerConfig {
   readonly store: OperationStore;
   readonly lockProvider: OperationLockProvider;
   readonly logger: SafeLogger;
+  readonly chatManager?: BotChatManager;
   readonly awaitingTimeoutMs?: number;
 }
 
@@ -60,9 +66,30 @@ export type ConfirmAndSendResult =
       readonly duplicateWarning?: DuplicateWarning;
     };
 
+export type BalanceInquiryStatus =
+  | 'success'
+  | 'unrecognized_reply'
+  | 'rejected_or_error'
+  | 'no_reply_timeout'
+  | 'send_failed';
+
 export type BalanceInquiryResult =
-  | { readonly ok: true; readonly balance: number; readonly rawText: string; readonly receivedAt: number }
-  | { readonly ok: false; readonly errorMessageAr: string };
+  | {
+      readonly ok: true;
+      readonly status: 'success';
+      readonly balance: number;
+      readonly rawText: string;
+      readonly receivedAt: number;
+      readonly messageId?: number;
+    }
+  | {
+      readonly ok: false;
+      readonly status: Exclude<BalanceInquiryStatus, 'success'>;
+      readonly errorMessageAr: string;
+      readonly rawText?: string;
+      readonly receivedAt?: number;
+      readonly messageId?: number;
+    };
 
 function generateOperationId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -77,6 +104,7 @@ export class OperationManager {
   private readonly store: OperationStore;
   private readonly lockProvider: OperationLockProvider;
   private readonly logger: SafeLogger;
+  private readonly chatManager?: BotChatManager;
   private readonly awaitingTimeoutMs: number;
 
   private operations: FinancialOperation[] = [];
@@ -86,7 +114,7 @@ export class OperationManager {
   private readonly timeoutTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly stateListeners = new Set<(operations: readonly FinancialOperation[]) => void>();
   private readonly balanceListeners = new Set<
-    (event: BotMessageEvent, parsed: ParsedBotReply) => void
+    (event: BotMessageEvent, parsed: ParsedBotReply) => boolean
   >();
   private readonly unsubscribers: Array<() => void> = [];
 
@@ -96,13 +124,24 @@ export class OperationManager {
     this.store = config.store;
     this.lockProvider = config.lockProvider;
     this.logger = config.logger;
+    this.chatManager = config.chatManager;
     this.awaitingTimeoutMs = config.awaitingTimeoutMs ?? 45_000;
 
-    this.unsubscribers.push(
-      this.transport.subscribeMessages((event) => {
-        void this.handleIncomingBotMessage(event);
-      }),
-    );
+    if (this.chatManager) {
+      // OperationManager acts purely as a consumer of verified bot messages received by BotChatManager
+      this.unsubscribers.push(
+        this.chatManager.subscribeIncomingBotMessages((event) => {
+          void this.handleIncomingBotMessage(event);
+        }),
+      );
+    } else {
+      this.unsubscribers.push(
+        this.transport.subscribeMessages((event) => {
+          void this.handleIncomingBotMessage(event);
+        }),
+      );
+    }
+
     this.unsubscribers.push(
       this.transport.subscribeConnection((status) => {
         void this.handleConnectionChange(status);
@@ -112,6 +151,7 @@ export class OperationManager {
 
   async initialize(): Promise<readonly FinancialOperation[]> {
     this.operations = [...(await this.store.loadOperations())];
+    this.syncAwaitingStateToChatManager();
     await this.reconcileWithBotHistory();
     this.notify();
     return this.getOperations();
@@ -393,6 +433,15 @@ export class OperationManager {
         statusSummaryAr: 'تم إرسال الأمر وبانتظار رد البوت...',
       });
       await this.replaceOperation(awaitingOp);
+      if (this.chatManager) {
+        void this.chatManager.recordOutgoingSend({
+          messageId: sendResult.messageId,
+          text: commandText,
+          timestamp: sendResult.timestamp,
+          clientRequestId: awaitingOp.clientRequestId,
+          linkedOperationId: awaitingOp.id,
+        });
+      }
       this.armTimeout(operationId);
 
       return { ok: true, operation: awaitingOp };
@@ -504,65 +553,167 @@ export class OperationManager {
     if (this.transport.getConnectionStatus() !== 'connected') {
       return {
         ok: false,
+        status: 'send_failed',
         errorMessageAr: 'الاتصال بالبوت غير نشط حالياً. تعذر الاستعلام عن الرصيد.',
       };
     }
 
+    const balanceCommand = this.protocol.buildBalanceCommand();
+    const clientRequestId = generateOperationId();
+    const sendStartedAt = Date.now();
     const sendRes = await this.transport.sendCommand({
-      clientRequestId: generateOperationId(),
-      text: this.protocol.buildBalanceCommand(),
-      createdAt: Date.now(),
+      clientRequestId,
+      text: balanceCommand,
+      createdAt: sendStartedAt,
     });
 
     if (!sendRes.sent) {
-      return { ok: false, errorMessageAr: sendRes.errorMessageAr };
+      return {
+        ok: false,
+        status: 'send_failed',
+        errorMessageAr: sendRes.errorMessageAr,
+      };
+    }
+
+    if (this.chatManager) {
+      void this.chatManager.recordOutgoingSend({
+        messageId: sendRes.messageId,
+        text: balanceCommand,
+        timestamp: sendRes.timestamp,
+        clientRequestId,
+      });
     }
 
     return new Promise<BalanceInquiryResult>((resolve) => {
       let settled = false;
+      let midWaitSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (midWaitSyncTimer) {
+          clearTimeout(midWaitSyncTimer);
+          midWaitSyncTimer = null;
+        }
+        this.balanceListeners.delete(listener);
+      };
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          this.balanceListeners.delete(listener);
+          cleanup();
           resolve({
             ok: false,
-            errorMessageAr: 'انتهت مهلة انتظار رد /balance من البوت.',
+            status: 'no_reply_timeout',
+            errorMessageAr: 'لم يصل أي رد من البوت على أمر /balance قبل انتهاء المهلة.',
           });
         }
       }, timeoutMs);
 
-      const listener = (event: BotMessageEvent, parsed: ParsedBotReply) => {
-        if (settled) return;
-        const matchesReply =
-          event.replyToMessageId === undefined || event.replyToMessageId === sendRes.messageId;
-        if (!matchesReply) return;
+      if (timeoutMs >= 300) {
+        const midDelay = Math.min(Math.max(150, Math.floor(timeoutMs * 0.5)), 4_000);
+        midWaitSyncTimer = setTimeout(() => {
+          if (settled) return;
+          if (this.chatManager) {
+            void this.chatManager.syncHistory({
+              reason: 'poll',
+              limit: 20,
+              force: true,
+            });
+          } else {
+            void this.transport
+              .fetchRecentBotMessages(10)
+              .then((events) => {
+                for (const evt of events) {
+                  void this.handleIncomingBotMessage(evt);
+                }
+              })
+              .catch(() => undefined);
+          }
+        }, midDelay);
+      }
+
+      const listener = (event: BotMessageEvent, parsed: ParsedBotReply): boolean => {
+        if (settled) return false;
+
+        const isDirectReply = event.replyToMessageId === sendRes.messageId;
+        const isUnthreadedCandidate =
+          event.replyToMessageId === undefined &&
+          ((sendRes.messageId > 0 && event.messageId > sendRes.messageId) ||
+            normalizeEpochMs(event.timestamp) >=
+              normalizeEpochMs(sendStartedAt) - DEFAULT_CLOCK_SKEW_TOLERANCE_MS);
+
+        if (!isDirectReply && !isUnthreadedCandidate) {
+          return false;
+        }
+
+        // Do not accidentally consume a financial operation reply when unthreaded
+        if (!isDirectReply && parsed.outcome !== 'balance_info') {
+          const matchCheck = matchBotMessageToOperation(event, parsed, this.operations);
+          if (
+            matchCheck.kind !== 'none' &&
+            (parsed.botOrderId !== undefined ||
+              parsed.extractedPhone !== undefined ||
+              parsed.extractedAmount !== undefined)
+          ) {
+            return false;
+          }
+        }
 
         if (parsed.outcome === 'balance_info' && parsed.extractedBalance !== undefined) {
           settled = true;
-          clearTimeout(timer);
-          this.balanceListeners.delete(listener);
+          cleanup();
           resolve({
             ok: true,
+            status: 'success',
             balance: parsed.extractedBalance,
             rawText: parsed.rawText,
             receivedAt: event.timestamp,
+            messageId: event.messageId,
           });
-        } else if (
+          return true;
+        }
+
+        if (
           parsed.outcome === 'unregistered' ||
-          parsed.outcome === 'pending_registration'
+          parsed.outcome === 'pending_registration' ||
+          parsed.outcome === 'failed'
         ) {
           settled = true;
-          clearTimeout(timer);
-          this.balanceListeners.delete(listener);
-          resolve({ ok: false, errorMessageAr: parsed.summaryAr });
+          cleanup();
+          resolve({
+            ok: false,
+            status: 'rejected_or_error',
+            errorMessageAr: parsed.summaryAr,
+            rawText: parsed.rawText,
+            receivedAt: event.timestamp,
+            messageId: event.messageId,
+          });
+          return true;
         }
+
+        // Bot replied with text not recognized as a known balance pattern
+        settled = true;
+        cleanup();
+        resolve({
+          ok: false,
+          status: 'unrecognized_reply',
+          errorMessageAr:
+            'وصل رد من البوت على /balance لكن تعذر استخراج قيمة الرصيد من صيغته.',
+          rawText: parsed.rawText,
+          receivedAt: event.timestamp,
+          messageId: event.messageId,
+        });
+        return true;
       };
 
       this.balanceListeners.add(listener);
     });
   }
 
-  async handleIncomingBotMessage(event: BotMessageEvent): Promise<void> {
+  async handleIncomingBotMessage(
+    event: BotMessageEvent,
+    sensitiveCardCodeFallback?: string,
+  ): Promise<void> {
     if (!this.transport.isTrustedBotMessage(event)) {
       this.logger.warn('SecurityFilter', 'Rejected message not from verified BOT_ID', {
         chatId: event.chatId,
@@ -578,19 +729,26 @@ export class OperationManager {
     }
     this.seenUpdateIds.add(dedupeKey);
 
-    const parsed = this.protocol.parseBotReply(event.text, event.inlineButtons);
+    const rawParsed = this.protocol.parseBotReply(event.text, event.inlineButtons);
+    const parsed: ParsedBotReply =
+      !rawParsed.sensitiveCardCode && sensitiveCardCodeFallback
+        ? { ...rawParsed, sensitiveCardCode: sensitiveCardCodeFallback }
+        : rawParsed;
 
-    if (
-      parsed.outcome === 'balance_info' ||
-      ((parsed.outcome === 'unregistered' || parsed.outcome === 'pending_registration') &&
-        this.balanceListeners.size > 0)
-    ) {
+    if (this.balanceListeners.size > 0) {
+      let consumedByBalance = false;
       for (const listener of this.balanceListeners) {
-        listener(event, parsed);
+        if (listener(event, parsed)) {
+          consumedByBalance = true;
+        }
       }
-      if (parsed.outcome === 'balance_info') {
+      if (consumedByBalance) {
         return;
       }
+    }
+
+    if (parsed.outcome === 'balance_info') {
+      return;
     }
 
     const matched = matchBotMessageToOperation(event, parsed, this.operations);
@@ -603,9 +761,15 @@ export class OperationManager {
       for (const op of matched.candidates) {
         if (op.status === 'awaiting' || op.status === 'send_attempted_unknown') {
           this.clearTimeoutFor(op.id);
+          const updatedReplies = op.rawBotReplies.includes(parsed.rawText)
+            ? op.rawBotReplies
+            : [...op.rawBotReplies, parsed.rawText];
+          const updatedMsgIds = op.botReplyMessageIds.includes(event.messageId)
+            ? op.botReplyMessageIds
+            : [...op.botReplyMessageIds, event.messageId];
           const updated = transitionOperation(op, 'uncertain', {
-            rawBotReplies: [...op.rawBotReplies, parsed.rawText],
-            botReplyMessageIds: [...op.botReplyMessageIds, event.messageId],
+            rawBotReplies: updatedReplies,
+            botReplyMessageIds: updatedMsgIds,
             pendingBotPrompt: null,
             statusSummaryAr:
               'وصل رد لا يمكن نسبته بشكل فريد لعملية واحدة. يرجى التحقق من محادثة البوت.',
@@ -681,22 +845,61 @@ export class OperationManager {
           await this.replaceOperation(updated);
         }
       }
+      return;
+    }
+
+    if (status === 'connected') {
+      await this.reconcileWithBotHistory();
     }
   }
 
   async reconcileWithBotHistory(): Promise<void> {
-    const hasUnresolved = this.operations.some((op) => isUnresolvedOperationStatus(op.status));
-    if (!hasUnresolved) {
+    const unresolvedOps = this.operations.filter((op) => isUnresolvedOperationStatus(op.status));
+    if (unresolvedOps.length === 0) {
       return;
     }
 
     try {
-      const history = await this.transport.fetchRecentBotMessages(30);
-      for (const event of history) {
-        await this.handleIncomingBotMessage(event);
+      if (this.chatManager) {
+        await this.chatManager.syncHistory({
+          reason: 'unresolved_operation',
+          limit: 40,
+          force: true,
+        });
+        const chatMessages = this.chatManager.getMessages();
+        for (const msg of chatMessages) {
+          if (msg.direction !== 'incoming' || msg.messageId === undefined) continue;
+          const alreadyLinkedToAll = unresolvedOps.every((op) =>
+            op.botReplyMessageIds.includes(msg.messageId!),
+          );
+          if (alreadyLinkedToAll && !msg.isEdited) continue;
+
+          const replayEvent: BotMessageEvent = {
+            updateId: `history-replay-${msg.messageId}-${msg.isEdited ? msg.editedAt ?? msg.timestamp : '0'}`,
+            messageId: msg.messageId,
+            chatId: msg.chatId,
+            senderId: msg.senderId,
+            isBotVerified: true,
+            text: msg.text,
+            replyToMessageId: msg.replyToMessageId,
+            inlineButtons: msg.inlineButtons,
+            replyKeyboard: msg.replyKeyboard,
+            replyKeyboardHide: msg.replyKeyboardHide,
+            replyKeyboardOneTime: msg.replyKeyboardOneTime,
+            replyKeyboardPlaceholder: msg.replyKeyboardPlaceholder,
+            timestamp: msg.editedAt ?? msg.timestamp,
+            isEdited: msg.isEdited,
+          };
+          await this.handleIncomingBotMessage(replayEvent, msg.sensitiveCardCode);
+        }
+      } else {
+        const history = await this.transport.fetchRecentBotMessages(30);
+        for (const event of history) {
+          await this.handleIncomingBotMessage(event);
+        }
       }
     } catch {
-      this.logger.warn('OperationManager', 'Startup reconciliation skipped due to fetch error');
+      this.logger.warn('OperationManager', 'History reconciliation skipped due to fetch error');
     }
   }
 
@@ -753,8 +956,14 @@ export class OperationManager {
     const updatedMessageIds = target.botReplyMessageIds.includes(event.messageId)
       ? target.botReplyMessageIds
       : [...target.botReplyMessageIds, event.messageId];
-    const updatedRawReplies = [...target.rawBotReplies, parsed.rawText];
+    const updatedRawReplies = target.rawBotReplies.includes(parsed.rawText)
+      ? target.rawBotReplies
+      : [...target.rawBotReplies, parsed.rawText];
     const botOrderId = parsed.botOrderId ?? target.botOrderId;
+
+    if (this.chatManager) {
+      void this.chatManager.linkMessageToOperation(event.messageId, target.id);
+    }
 
     // 1. Intermediate waiting message (#{orderId})
     if (parsed.outcome === 'pending') {
@@ -959,7 +1168,19 @@ export class OperationManager {
   private async replaceOperation(updated: FinancialOperation): Promise<void> {
     this.operations = this.operations.map((op) => (op.id === updated.id ? updated : op));
     await this.store.saveOperation(updated);
+    this.syncAwaitingStateToChatManager();
     this.notify();
+  }
+
+  private syncAwaitingStateToChatManager(): void {
+    if (!this.chatManager) return;
+    const hasActiveAwaiting = this.operations.some(
+      (op) =>
+        op.status === 'sending' ||
+        op.status === 'awaiting' ||
+        op.status === 'send_attempted_unknown',
+    );
+    this.chatManager.setHasActiveFinancialAwaiting(hasActiveAwaiting);
   }
 
   private notify(): void {

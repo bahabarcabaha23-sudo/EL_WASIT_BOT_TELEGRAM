@@ -12,6 +12,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        injectRegister: false,
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
@@ -63,6 +64,23 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
+      // src/main.tsx registers the service worker directly via `virtual:pwa-register`.
+      // Remove vite-plugin-pwa's injected `vite-plugin-pwa:register-dev-sw` script in dev
+      // because it invokes `import.meta.hot.send()`, which throws in `@vite/client`
+      // whenever HMR WebSockets are disabled or blocked by a reverse proxy.
+      {
+        name: 'remove-redundant-dev-sw-hmr-script',
+        apply: 'serve',
+        transformIndexHtml: {
+          order: 'post',
+          handler(html: string): string {
+            return html.replace(
+              /<script\s+id="vite-plugin-pwa:register-dev-sw"[^>]*>[\s\S]*?<\/script>/g,
+              '',
+            );
+          },
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -95,6 +113,9 @@ export default defineConfig(() => {
       },
     },
     server: {
+      host: '0.0.0.0',
+      port: 3000,
+      allowedHosts: true,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

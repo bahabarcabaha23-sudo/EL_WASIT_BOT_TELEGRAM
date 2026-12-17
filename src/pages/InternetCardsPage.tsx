@@ -171,6 +171,31 @@ export function InternetCardsPage() {
           {trackedOperation.sensitiveCardCode && (
             <MaskedCodeBox code={trackedOperation.sensitiveCardCode} />
           )}
+
+          {trackedOperation.rawBotReplies.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  ردود البوت المستلمة:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRoute('bot_mirror')}
+                  className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  فتح محادثة البوت
+                </button>
+              </div>
+              {trackedOperation.rawBotReplies.map((reply, idx) => (
+                <p
+                  key={idx}
+                  className="text-xs font-mono text-slate-800 dark:text-slate-200 break-words whitespace-pre-line"
+                >
+                  {reply}
+                </p>
+              ))}
+            </div>
+          )}
         </section>
       )}
 

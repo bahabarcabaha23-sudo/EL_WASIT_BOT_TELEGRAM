@@ -7,6 +7,7 @@ import {
   Moon,
   QrCode,
   RefreshCw,
+  Settings,
   ShieldCheck,
   Smartphone,
   Sun,
@@ -34,9 +35,14 @@ export function LoginPage() {
     runtimeConfig,
     transport,
     authState,
+    activeAccount,
+    accounts,
+    setShowUnauthSettings,
     theme,
     setTheme,
     acceptConsentAndContinue,
+    trustResolvedBotId,
+    performLogout,
     lastLogoutResult,
     clearLastLogoutResult,
   } = useAppContext();
@@ -44,6 +50,9 @@ export function LoginPage() {
   const fakeTransport = transport instanceof FakeTransport ? transport : null;
 
   const [consentChecked, setConsentChecked] = useState(false);
+  const [confirmBotTrustChecked, setConfirmBotTrustChecked] = useState(false);
+  const [isConfirmingBotTrust, setIsConfirmingBotTrust] = useState(false);
+  const [isLoggingOutMismatch, setIsLoggingOutMismatch] = useState(false);
   const [method, setMethod] = useState<AuthMethod>('qr');
   const [dialCode, setDialCode] = useState('+213');
   const [localPhone, setLocalPhone] = useState('');
@@ -53,6 +62,10 @@ export function LoginPage() {
     fakeTransport?.getRequireFake2FA() ?? false,
   );
   const [qrSecondsLeft, setQrSecondsLeft] = useState(30);
+
+  useEffect(() => {
+    setConfirmBotTrustChecked(false);
+  }, [authState]);
 
   useEffect(() => {
     if (authState.kind !== 'qr_ready') return;
@@ -105,18 +118,47 @@ export function LoginPage() {
           <PWAInstallButton />
           <button
             type="button"
+            onClick={() => setShowUnauthSettings(true)}
+            className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium inline-flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+          >
+            <Settings className="h-4 w-4" aria-hidden="true" />
+            <span>الإعدادات والحسابات</span>
+          </button>
+          <button
+            type="button"
             onClick={() => void setTheme(theme === 'dark' ? 'light' : 'dark')}
             aria-label={theme === 'dark' ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
             className="min-h-[44px] min-w-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium inline-flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            <span>{theme === 'dark' ? 'الوضع الفاتح' : 'الوضع الداكن'}</span>
+            <span className="hidden sm:inline">{theme === 'dark' ? 'الوضع الفاتح' : 'الوضع الداكن'}</span>
           </button>
         </div>
       </header>
 
       <main className="flex-1 flex items-center justify-center p-4 lg:p-8">
         <div className="w-full max-w-2xl space-y-5">
+          {accounts.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                <span className="text-slate-500 dark:text-slate-400">الحساب المحدد حالياً:</span>
+                <span className="font-bold text-slate-900 dark:text-slate-100">
+                  {activeAccount.label}
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="ltr-digits font-mono text-slate-600 dark:text-slate-300">
+                  @{runtimeConfig.botUsername}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowUnauthSettings(true)}
+                className="font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+              >
+                تغيير أو إضافة حساب
+              </button>
+            </div>
+          )}
           {lastLogoutResult && (
             <StateNoticePanel
               variant={lastLogoutResult.requiresManualRevoke ? 'warning' : 'empty'}
@@ -236,11 +278,120 @@ export function LoginPage() {
                     className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 p-4 flex items-start gap-3"
                   >
                     <AlertTriangle className="h-5 w-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-                    <div className="space-y-1">
-                      <p className="text-sm font-semibold text-rose-800 dark:text-rose-300">
-                        تعذر إكمال تسجيل الدخول
-                      </p>
-                      <p className="text-sm text-rose-700 dark:text-rose-200">{authState.messageAr}</p>
+                    <div className="space-y-3 flex-1 min-w-0">
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold text-rose-800 dark:text-rose-300">
+                          تعذر إكمال تسجيل الدخول
+                        </p>
+                        <p className="text-sm text-rose-700 dark:text-rose-200 leading-relaxed">
+                          {authState.messageAr}
+                        </p>
+                      </div>
+
+                      {authState.code === 'BOT_IDENTITY_MISMATCH' && authState.botMismatch && (
+                        <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-white/80 dark:bg-slate-900/70 p-3 space-y-3 text-xs text-slate-800 dark:text-slate-200">
+                          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <dt className="text-slate-500 dark:text-slate-400">المعرف المتوقع (BOT_ID)</dt>
+                              <dd className="ltr-digits font-mono font-semibold">
+                                {authState.botMismatch.expectedBotId}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="text-slate-500 dark:text-slate-400">المعرف الفعلي من Telegram</dt>
+                              <dd className="ltr-digits font-mono font-semibold">
+                                {authState.botMismatch.resolvedBotId}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="text-slate-500 dark:text-slate-400">نوع الحساب</dt>
+                              <dd className="ltr-digits font-mono">
+                                {authState.botMismatch.peerType} (isBot: {String(authState.botMismatch.isBot ?? false)})
+                              </dd>
+                            </div>
+                            {authState.botMismatch.resolvedUsername && (
+                              <div>
+                                <dt className="text-slate-500 dark:text-slate-400">اسم المستخدم العائد</dt>
+                                <dd className="ltr-digits font-mono">
+                                  @{authState.botMismatch.resolvedUsername}
+                                </dd>
+                              </div>
+                            )}
+                          </dl>
+
+                          {authState.botMismatch.peerType === 'user' &&
+                            authState.botMismatch.isBot !== false && (
+                              <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/50 space-y-2.5">
+                                <label className="flex items-start gap-2 cursor-pointer leading-relaxed">
+                                  <input
+                                    type="checkbox"
+                                    checked={confirmBotTrustChecked}
+                                    onChange={(e) => setConfirmBotTrustChecked(e.target.checked)}
+                                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-700"
+                                  />
+                                  <span>
+                                    تحققتُ أن المعرف الرقمي{' '}
+                                    <span className="ltr-digits font-mono font-semibold">
+                                      {authState.botMismatch.resolvedBotId}
+                                    </span>{' '}
+                                    هو المعرف الحقيقي لبوت <span className="ltr-digits font-semibold">@{authState.botMismatch.botUsername}</span> وأوافق على اعتماده في هذا المتصفح.
+                                  </span>
+                                </label>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={!confirmBotTrustChecked || isConfirmingBotTrust || isLoggingOutMismatch}
+                                    onClick={() => {
+                                      const resolvedId = authState.botMismatch?.resolvedBotId;
+                                      if (!resolvedId) return;
+                                      setIsConfirmingBotTrust(true);
+                                      void trustResolvedBotId(resolvedId).finally(() =>
+                                        setIsConfirmingBotTrust(false),
+                                      );
+                                    }}
+                                    className="min-h-[40px] px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                  >
+                                    {isConfirmingBotTrust
+                                      ? 'جارٍ التحقق والاعتماد...'
+                                      : `اعتماد المعرف ${authState.botMismatch.resolvedBotId} والمتابعة`}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isConfirmingBotTrust || isLoggingOutMismatch}
+                                    onClick={() => {
+                                      setIsLoggingOutMismatch(true);
+                                      void performLogout().finally(() =>
+                                        setIsLoggingOutMismatch(false),
+                                      );
+                                    }}
+                                    className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {isLoggingOutMismatch ? 'جارٍ الخروج...' : 'تسجيل الخروج وحذف الجلسة'}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                          {(authState.botMismatch.peerType !== 'user' ||
+                            authState.botMismatch.isBot === false) && (
+                            <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/50">
+                              <button
+                                type="button"
+                                disabled={isLoggingOutMismatch}
+                                onClick={() => {
+                                  setIsLoggingOutMismatch(true);
+                                  void performLogout().finally(() =>
+                                    setIsLoggingOutMismatch(false),
+                                  );
+                                }}
+                                className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                              >
+                                {isLoggingOutMismatch ? 'جارٍ الخروج...' : 'تسجيل الخروج وحذف الجلسة'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

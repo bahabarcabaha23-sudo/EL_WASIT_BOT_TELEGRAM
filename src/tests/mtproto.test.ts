@@ -5,7 +5,10 @@ import type { BotMessageEvent } from '../transport/BotTransport';
 import {
   MtprotoTransport,
   extractInlineButtonsFromMarkup,
+  extractMarkupButtons,
+  isSafeExternalUrl,
   mapMtcuteMessageToBotEvent,
+  type MtprotoCallbackAnswerLike,
   type MtprotoClientAdapter,
   type MtprotoClientMessageLike,
   type MtprotoClientPeerLike,
@@ -42,6 +45,12 @@ class MockMtcuteAdapter implements MtprotoClientAdapter {
   require2faOnQr = false;
   sendTextError: unknown = null;
   callbackError: unknown = null;
+  callbackAnswerResult: MtprotoCallbackAnswerLike = { message: 'تم استلام الاختيار', alert: false };
+  startUpdatesLoopError: unknown = null;
+  updatesLoopActive = false;
+  startUpdatesLoopCalls = 0;
+  catchUpCalls = 0;
+  onStartUpdatesLoopHook?: () => void;
   logoutError: unknown = null;
   historyMessages: MtprotoClientMessageLike[] = [];
   sentTexts: Array<{ chatId: number; text: string; replyTo?: number }> = [];
@@ -55,11 +64,28 @@ class MockMtcuteAdapter implements MtprotoClientAdapter {
 
   async prepare(): Promise<void> {}
   async connect(): Promise<void> {}
-  async disconnect(): Promise<void> {}
+  async disconnect(): Promise<void> {
+    this.updatesLoopActive = false;
+  }
   async destroy(): Promise<void> {
+    this.updatesLoopActive = false;
     this.destroyed = true;
   }
-  async startUpdatesLoop(): Promise<void> {}
+  async startUpdatesLoop(): Promise<void> {
+    this.startUpdatesLoopCalls += 1;
+    if (this.startUpdatesLoopError) {
+      this.updatesLoopActive = false;
+      throw this.startUpdatesLoopError;
+    }
+    this.updatesLoopActive = true;
+    this.onStartUpdatesLoopHook?.();
+  }
+  isUpdatesLoopActive(): boolean {
+    return this.updatesLoopActive;
+  }
+  catchUpUpdates(): void {
+    this.catchUpCalls += 1;
+  }
 
   async getStoredSelf(): Promise<{ readonly userId: number } | null> {
     return this.storedSelf;
@@ -134,9 +160,14 @@ class MockMtcuteAdapter implements MtprotoClientAdapter {
     };
   }
 
-  async getCallbackAnswer(chatId: number, messageId: number, data: Uint8Array): Promise<void> {
+  async getCallbackAnswer(
+    chatId: number,
+    messageId: number,
+    data: Uint8Array,
+  ): Promise<MtprotoCallbackAnswerLike> {
     if (this.callbackError) throw this.callbackError;
     this.clickedCallbacks.push({ chatId, messageId, data });
+    return this.callbackAnswerResult;
   }
 
   async getHistory(_chatId: number, limit: number): Promise<readonly MtprotoClientMessageLike[]> {
@@ -170,6 +201,24 @@ class MockMtcuteAdapter implements MtprotoClientAdapter {
   emitNewMessage(msg: MtprotoClientMessageLike): void {
     for (const listener of this.newMsgListeners) {
       listener(msg);
+    }
+  }
+
+  emitEditMessage(msg: MtprotoClientMessageLike): void {
+    for (const listener of this.editMsgListeners) {
+      listener(msg);
+    }
+  }
+
+  emitConnectionState(state: MtcuteConnectionState): void {
+    for (const listener of this.connListeners) {
+      listener(state);
+    }
+  }
+
+  emitError(error: Error): void {
+    for (const listener of this.errorListeners) {
+      listener(error);
     }
   }
 }
@@ -232,7 +281,9 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     };
 
     const extracted = extractInlineButtonsFromMarkup(markup);
-    expect(extracted?.rows).toEqual([[{ text: '✅ تأكيد الطلب', callbackData: 'confirm_order:42' }]]);
+    expect(extracted?.rows).toEqual([
+      [{ text: '✅ تأكيد الطلب', kind: 'callback', callbackData: 'confirm_order:42' }],
+    ]);
 
     const mapped = mapMtcuteMessageToBotEvent(
       {
@@ -253,6 +304,107 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     expect(mapped.event.replyToMessageId).toBe(499);
     expect(mapped.event.isEdited).toBe(false);
     expect(mapped.event.inlineButtons?.[0]?.[0]?.callbackData).toBe('confirm_order:42');
+  });
+
+  it('supports callback, reply keyboard, safe URL, and copy buttons while omitting dead/unsafe buttons', async () => {
+    const encoder = new TextEncoder();
+    expect(isSafeExternalUrl('https://t.me/MinoAmin_bot')).toBe(true);
+    expect(isSafeExternalUrl('http://example.com')).toBe(true);
+    expect(isSafeExternalUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeExternalUrl('data:text/html,hi')).toBe(false);
+
+    const inlineMarkup: ParsedReplyMarkup = {
+      type: 'inline',
+      buttons: [
+        [
+          {
+            _: 'keyboardInlineButton',
+            text: 'تأكيد',
+            type: { _: 'inlineButtonTypeCallback', data: encoder.encode('ok_1') },
+          },
+          {
+            _: 'keyboardInlineButton',
+            text: 'فتح الموقع',
+            type: { _: 'inlineButtonTypeUrl', url: 'https://example.com/pay' },
+          },
+          {
+            _: 'keyboardInlineButton',
+            text: 'رابط خطير',
+            type: { _: 'inlineButtonTypeUrl', url: 'javascript:alert(1)' },
+          },
+          {
+            _: 'keyboardInlineButton',
+            text: 'نسخ الكود',
+            type: { _: 'inlineButtonTypeCopy', copyText: '1234-5678' },
+          },
+          {
+            _: 'keyboardInlineButton',
+            text: 'زر معطل',
+            type: { _: 'inlineButtonTypeDisabled' },
+          },
+        ],
+      ],
+    };
+
+    const extractedInline = extractMarkupButtons(inlineMarkup);
+    expect(extractedInline?.inlineRows[0]).toEqual([
+      { text: 'تأكيد', kind: 'callback', callbackData: 'ok_1', requiresPassword: undefined },
+      { text: 'فتح الموقع', kind: 'url', url: 'https://example.com/pay' },
+      { text: 'نسخ الكود', kind: 'copy', copyText: '1234-5678' },
+    ]);
+
+    const replyMarkup: ParsedReplyMarkup = {
+      type: 'reply',
+      singleUse: false,
+      placeholder: 'اختر خدمة',
+      buttons: [
+        [
+          { _: 'keyboardButton', text: '🎟️ Carte Internet', type: { _: 'buttonTypeDefault' } },
+          {
+            _: 'keyboardButton',
+            text: 'بوابة ويب',
+            type: { _: 'buttonTypeSimpleWebView', url: 'https://example.com/app' },
+          },
+          { _: 'keyboardButton', text: 'مشاركة الهاتف', type: { _: 'buttonTypeRequestPhone' } },
+        ],
+      ],
+    };
+
+    const extractedReply = extractMarkupButtons(replyMarkup);
+    expect(extractedReply?.replyRows[0]).toEqual([
+      { text: '🎟️ Carte Internet', kind: 'reply_text' },
+      { text: 'بوابة ويب', kind: 'url', url: 'https://example.com/app' },
+    ]);
+    expect(extractedReply?.placeholder).toBe('اختر خدمة');
+
+    const adapter = new MockMtcuteAdapter();
+    adapter.storedSelf = { userId: 555001 };
+    const transport = new MtprotoTransport({
+      apiId: 12345,
+      apiHash: 'hash',
+      clientFactory: () => adapter,
+    });
+    await transport.initialize();
+
+    const cbRes = await transport.clickInlineButton(700, {
+      text: 'تأكيد',
+      kind: 'callback',
+      callbackData: 'ok_1',
+    });
+    expect(cbRes.sent).toBe(true);
+    if (cbRes.sent) {
+      expect(cbRes.callbackAnswerText).toBe('تم استلام الاختيار');
+    }
+    expect(adapter.clickedCallbacks).toHaveLength(1);
+
+    const replyBtnRes = await transport.clickInlineButton(700, {
+      text: '🎟️ Carte Internet',
+      kind: 'reply_text',
+    });
+    expect(replyBtnRes.sent).toBe(true);
+    expect(adapter.sentTexts.at(-1)?.text).toBe('🎟️ Carte Internet');
+
+    transport.dispose();
   });
 
   it('restores valid session and enforces strict BOT_ID = 7549376493 verification', async () => {
@@ -320,14 +472,14 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     transport.dispose();
   });
 
-  it('refuses messaging when resolved @MinoAmin_bot ID does not match expected BOT_ID', async () => {
+  it('refuses messaging when resolved @MinoAmin_bot ID does not match expected BOT_ID and supports explicit bot ID verification', async () => {
     const adapter = new MockMtcuteAdapter();
     adapter.storedSelf = { userId: 555001 };
     adapter.botPeer = {
       type: 'user',
       id: 111222333,
       isBot: true,
-      username: 'FakeBot',
+      username: 'MinoAmin_bot',
     };
 
     const transport = new MtprotoTransport({
@@ -337,7 +489,19 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     });
     await transport.initialize();
 
-    expect(transport.getAuthState().kind).toBe('error');
+    const errState = transport.getAuthState();
+    expect(errState.kind).toBe('error');
+    if (errState.kind === 'error') {
+      expect(errState.code).toBe('BOT_IDENTITY_MISMATCH');
+      expect(errState.botMismatch).toEqual({
+        botUsername: 'MinoAmin_bot',
+        expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+        resolvedBotId: 111222333,
+        peerType: 'user',
+        isBot: true,
+        resolvedUsername: 'MinoAmin_bot',
+      });
+    }
     expect(transport.getConnectionStatus()).toBe('error');
 
     const res = await transport.sendCommand({
@@ -347,6 +511,24 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     });
     expect(res.sent).toBe(false);
     expect(adapter.sentTexts.length).toBe(0);
+
+    // Refuses trusting a mismatched ID that does not match Telegram's resolved peer
+    await transport.trustResolvedBotId(999888777);
+    expect(transport.getAuthState().kind).toBe('error');
+
+    // Allows explicit confirmation of the live resolved Telegram bot ID
+    await transport.trustResolvedBotId(111222333);
+    expect(transport.getAuthState().kind).toBe('authenticated');
+    expect(transport.getConnectionStatus()).toBe('connected');
+    expect(transport.getBotIdentity().expectedBotId).toBe(111222333);
+
+    const allowedRes = await transport.sendCommand({
+      clientRequestId: 'req-allowed',
+      text: '0661234567 100',
+      createdAt: Date.now(),
+    });
+    expect(allowedRes.sent).toBe(true);
+    expect(adapter.sentTexts[0]?.chatId).toBe(111222333);
 
     transport.dispose();
   });
@@ -432,6 +614,164 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     expect(logoutRes.remoteRevoked).toBe(false);
     expect(logoutRes.requiresManualRevoke).toBe(true);
     expect(transport.getAuthState().kind).toBe('unauthenticated');
+  });
+
+  it('never swallows startUpdatesLoop errors and refuses connected status until updates are active', async () => {
+    const adapter = new MockMtcuteAdapter();
+    adapter.storedSelf = { userId: 555001 };
+    adapter.startUpdatesLoopError = new Error('WebSocket failed while fetching updates state');
+
+    const transport = new MtprotoTransport({
+      apiId: 12345,
+      apiHash: 'hash',
+      clientFactory: () => adapter,
+    });
+    await transport.initialize();
+
+    expect(transport.getAuthState().kind).toBe('authenticated');
+    expect(transport.getConnectionStatus()).toBe('error');
+    const health = transport.getHealthInfo();
+    expect(health.updatesReadiness).toBe('error');
+    expect(health.isUpdatesActive).toBe(false);
+    expect(health.lastUpdatesErrorAr).toBeTruthy();
+
+    // Must block sending until updates reception is also ready
+    const blocked = await transport.sendCommand({
+      clientRequestId: 'blocked-until-updates',
+      text: '/balance',
+      createdAt: Date.now(),
+    });
+    expect(blocked.sent).toBe(false);
+
+    // Recover updates loop cleanly
+    adapter.startUpdatesLoopError = null;
+    const recovered = await transport.reconnectAndSync();
+    expect(recovered).toBe(true);
+    expect(transport.getConnectionStatus()).toBe('connected');
+    expect(transport.getHealthInfo().updatesReadiness).toBe('active');
+    expect(adapter.catchUpCalls).toBeGreaterThanOrEqual(1);
+
+    transport.dispose();
+  });
+
+  it('verifies bot identity before starting updates so early updates are never dropped, handles edits, and triggers catchUp on reconnect', async () => {
+    const adapter = new MockMtcuteAdapter();
+    adapter.storedSelf = { userId: 555001 };
+
+    const received: BotMessageEvent[] = [];
+    // Emit a real bot message immediately when startUpdatesLoop runs!
+    adapter.onStartUpdatesLoopHook = () => {
+      adapter.emitNewMessage({
+        id: 201,
+        chat: { id: DEFAULT_MINOAMIN_BOT_ID },
+        sender: { id: DEFAULT_MINOAMIN_BOT_ID },
+        isOutgoing: false,
+        text: 'مرحباً بك في البوت',
+        date: new Date(1_700_000_000_000),
+        editDate: null,
+        markup: null,
+      });
+    };
+
+    const transport = new MtprotoTransport({
+      apiId: 12345,
+      apiHash: 'hash',
+      clientFactory: () => adapter,
+    });
+    transport.subscribeMessages((ev) => received.push(ev));
+
+    await transport.initialize();
+    expect(received).toHaveLength(1);
+    expect(received[0]?.text).toBe('مرحباً بك في البوت');
+
+    // Emit edit of existing message
+    adapter.emitEditMessage({
+      id: 201,
+      chat: { id: DEFAULT_MINOAMIN_BOT_ID },
+      sender: { id: DEFAULT_MINOAMIN_BOT_ID },
+      isOutgoing: false,
+      text: 'مرحباً بك في البوت (محدث)',
+      date: new Date(1_700_000_000_000),
+      editDate: new Date(1_700_000_005_000),
+      markup: null,
+    });
+    expect(received).toHaveLength(2);
+    expect(received[1]?.isEdited).toBe(true);
+    expect(received[1]?.updateId).not.toBe(received[0]?.updateId);
+
+    // Surface runtime client errors clearly
+    adapter.updatesLoopActive = false;
+    adapter.emitError(new Error('Updates loop stopped unexpectedly'));
+    expect(transport.getConnectionStatus()).toBe('error');
+    expect(transport.getHealthInfo().lastUpdatesErrorAr).toBeTruthy();
+
+    // Reconnect should restore updates loop and call catchUp
+    const catchUpBefore = adapter.catchUpCalls;
+    adapter.emitConnectionState('connecting');
+    expect(transport.getConnectionStatus()).toBe('reconnecting');
+    adapter.emitConnectionState('connected');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(transport.getConnectionStatus()).toBe('connected');
+    expect(adapter.catchUpCalls).toBeGreaterThan(catchUpBefore);
+
+    transport.dispose();
+  });
+
+  it('fetches full chat history strictly isolated to @MinoAmin_bot chat', async () => {
+    const adapter = new MockMtcuteAdapter();
+    adapter.storedSelf = { userId: 555001 };
+    adapter.historyMessages = [
+      {
+        id: 10,
+        chat: { id: DEFAULT_MINOAMIN_BOT_ID },
+        sender: { id: 555001 },
+        isOutgoing: true,
+        text: '/start',
+        date: new Date(1_700_000_000_000),
+        editDate: null,
+        markup: null,
+      },
+      {
+        id: 11,
+        chat: { id: DEFAULT_MINOAMIN_BOT_ID },
+        sender: { id: DEFAULT_MINOAMIN_BOT_ID },
+        isOutgoing: false,
+        text: 'أهلاً بك',
+        date: new Date(1_700_000_001_000),
+        editDate: null,
+        markup: null,
+      },
+      {
+        id: 12,
+        chat: { id: 999888 },
+        sender: { id: 999888 },
+        isOutgoing: false,
+        text: 'رسالة من محادثة أخرى يجب تجاهلها',
+        date: new Date(1_700_000_002_000),
+        editDate: null,
+        markup: null,
+      },
+    ];
+
+    const transport = new MtprotoTransport({
+      apiId: 12345,
+      apiHash: 'hash',
+      clientFactory: () => adapter,
+    });
+    await transport.initialize();
+
+    const chatHistory = await transport.fetchChatHistory(20);
+    expect(chatHistory).toHaveLength(2);
+    expect(chatHistory.map((m) => ({ id: m.messageId, out: m.isOutgoing }))).toEqual([
+      { id: 10, out: true },
+      { id: 11, out: false },
+    ]);
+
+    const botOnly = await transport.fetchRecentBotMessages(20);
+    expect(botOnly).toHaveLength(1);
+    expect(botOnly[0]?.messageId).toBe(11);
+
+    transport.dispose();
   });
 
   it('generates a scannable QR code PNG data URL for tg://login URIs', async () => {

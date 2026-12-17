@@ -9,7 +9,6 @@ import {
 } from '../components/status/StatusIndicators';
 import type { FinancialOperation, OperationStatus, ServiceType } from '../domain/types';
 import { OPERATOR_LABELS_AR } from '../domain/validation';
-import type { BotMessageEvent } from '../transport/BotTransport';
 
 type DateFilter = 'all' | 'today' | 'last_7_days';
 type StatusFilter = 'all' | 'success' | 'failed' | 'uncertain' | 'pending' | 'cancelled';
@@ -40,13 +39,20 @@ function matchesStatusFilter(status: OperationStatus, filter: StatusFilter): boo
 }
 
 export function OperationsHistoryPage() {
-  const { operations, transport, manager, connectionStatus, setRoute } = useAppContext();
+  const {
+    operations,
+    chatManager,
+    chatMessages,
+    manager,
+    connectionStatus,
+    setRoute,
+  } = useAppContext();
 
   const [dateFilter, setDateFilter] = useState<DateFilter>('all');
   const [serviceFilter, setServiceFilter] = useState<'all' | ServiceType>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [selectedOpId, setSelectedOpId] = useState<string | null>(null);
-  const [recentBotMessages, setRecentBotMessages] = useState<readonly BotMessageEvent[] | null>(null);
+  const [showSyncedBotMessages, setShowSyncedBotMessages] = useState(false);
   const [loadingBotMessages, setLoadingBotMessages] = useState(false);
 
   const filteredOperations = useMemo(() => {
@@ -63,6 +69,11 @@ export function OperationsHistoryPage() {
     });
   }, [dateFilter, operations, serviceFilter, statusFilter]);
 
+  const recentIncomingMessages = useMemo(
+    () => chatMessages.filter((m) => m.direction === 'incoming').slice(-15),
+    [chatMessages],
+  );
+
   const selectedOp: FinancialOperation | null = selectedOpId
     ? operations.find((op) => op.id === selectedOpId) ?? null
     : null;
@@ -70,8 +81,13 @@ export function OperationsHistoryPage() {
   const handleCheckBotHistory = async () => {
     setLoadingBotMessages(true);
     try {
-      const msgs = await transport.fetchRecentBotMessages(15);
-      setRecentBotMessages(msgs);
+      await chatManager.syncHistory({
+        reason: 'manual',
+        limit: 30,
+        force: true,
+      });
+      await manager.reconcileWithBotHistory();
+      setShowSyncedBotMessages(true);
     } finally {
       setLoadingBotMessages(false);
     }
@@ -213,7 +229,7 @@ export function OperationsHistoryPage() {
                     type="button"
                     onClick={() => {
                       setSelectedOpId(op.id);
-                      setRecentBotMessages(null);
+                      setShowSyncedBotMessages(false);
                     }}
                     className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
                   >
@@ -343,25 +359,38 @@ export function OperationsHistoryPage() {
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void handleCheckBotHistory()}
-                  disabled={loadingBotMessages}
-                  className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Search className="h-4 w-4" aria-hidden="true" />
-                  <span>{loadingBotMessages ? 'جارٍ الجلب...' : 'فحص آخر رسائل البوت'}</span>
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCheckBotHistory()}
+                    disabled={loadingBotMessages}
+                    className="min-h-[40px] px-3 py-2 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Search className="h-4 w-4" aria-hidden="true" />
+                    <span>{loadingBotMessages ? 'جارٍ الجلب...' : 'مزامنة وفحص رسائل البوت'}</span>
+                  </button>
 
-                {recentBotMessages && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedOpId(null);
+                      setRoute('bot_mirror');
+                    }}
+                    className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <span>فتح محادثة البوت الكاملة</span>
+                  </button>
+                </div>
+
+                {showSyncedBotMessages && (
                   <div className="rounded-lg bg-white dark:bg-slate-950 p-3 border border-slate-200 dark:border-slate-800 space-y-1.5 max-h-40 overflow-y-auto">
-                    {recentBotMessages.length === 0 ? (
+                    {recentIncomingMessages.length === 0 ? (
                       <p className="text-xs text-slate-500">لا توجد رسائل حديثة متاحة من البوت.</p>
                     ) : (
-                      recentBotMessages.map((msg) => (
-                        <div key={msg.updateId} className="text-xs border-b border-slate-100 dark:border-slate-800 pb-1 last:border-0">
-                          <span className="font-mono text-slate-500 ltr-digits">#{msg.messageId}: </span>
-                          <span>{msg.text}</span>
+                      recentIncomingMessages.map((msg) => (
+                        <div key={msg.key} className="text-xs border-b border-slate-100 dark:border-slate-800 pb-1 last:border-0">
+                          <span className="font-mono text-slate-500 ltr-digits">#{msg.messageId ?? '—'}: </span>
+                          <span className="whitespace-pre-line">{msg.text}</span>
                         </div>
                       ))
                     )}

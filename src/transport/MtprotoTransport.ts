@@ -1,4 +1,5 @@
 import {
+  BaseTelegramClient,
   TelegramClient,
   tl,
   type ConnectionState as MtcuteConnectionState,
@@ -16,18 +17,34 @@ import {
 import type {
   AuthState,
   BotIdentityConfig,
+  BotIdentityMismatchInfo,
   BotMessageEvent,
   BotOutgoingMessage,
   BotTransport,
+  ChatHistoryMessage,
   ConnectionStatus,
   InlineButton,
   LogoutResult,
   SendMessageResult,
+  TransportHealthInfo,
+  UpdatesReadiness,
   UserProfile,
 } from './BotTransport';
 
 const utf8Decoder = new TextDecoder();
 const utf8Encoder = new TextEncoder();
+
+export function isSafeExternalUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
 
 export interface MtprotoClientUserLike {
   readonly id: number;
@@ -62,12 +79,20 @@ export interface MtprotoSignInQrParams {
   readonly abortSignal?: AbortSignal;
 }
 
+export interface MtprotoCallbackAnswerLike {
+  readonly message?: string;
+  readonly alert?: boolean;
+  readonly url?: string;
+}
+
 export interface MtprotoClientAdapter {
   prepare(): Promise<void>;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   destroy(): Promise<void>;
   startUpdatesLoop(): Promise<void>;
+  isUpdatesLoopActive?(): boolean;
+  catchUpUpdates?(): void;
   getStoredSelf(): Promise<{ readonly userId: number } | null>;
   getMe(): Promise<MtprotoClientUserLike>;
   getPeer(peer: string | number): Promise<MtprotoClientPeerLike>;
@@ -85,7 +110,7 @@ export interface MtprotoClientAdapter {
     chatId: number,
     messageId: number,
     data: Uint8Array,
-  ): Promise<void>;
+  ): Promise<MtprotoCallbackAnswerLike | void>;
   getHistory(chatId: number, limit: number): Promise<readonly MtprotoClientMessageLike[]>;
   logOut(): Promise<void>;
   onNewMessage(listener: (msg: MtprotoClientMessageLike) => void): () => void;
@@ -99,10 +124,13 @@ export function createMtcuteWebAdapter(options: {
   readonly apiHash: string;
   readonly storageDbName: string;
 }): MtprotoClientAdapter {
-  const client = new TelegramClient({
+  const baseClient = new BaseTelegramClient({
     apiId: options.apiId,
     apiHash: options.apiHash,
     storage: options.storageDbName,
+  });
+  const client = new TelegramClient({
+    client: baseClient,
   });
 
   return {
@@ -111,6 +139,10 @@ export function createMtcuteWebAdapter(options: {
     disconnect: () => client.disconnect(),
     destroy: () => client.destroy(),
     startUpdatesLoop: () => client.startUpdatesLoop(),
+    isUpdatesLoopActive: () => Boolean(baseClient.updates?.updatesLoopActive),
+    catchUpUpdates: () => {
+      baseClient.updates?.catchUp();
+    },
     getStoredSelf: async () => {
       const self = await client.storage.self.fetch();
       return self ? { userId: self.userId } : null;
@@ -194,13 +226,18 @@ export function createMtcuteWebAdapter(options: {
       return sent;
     },
     getCallbackAnswer: async (chatId, messageId, data) => {
-      await client.getCallbackAnswer({
+      const answer = await client.getCallbackAnswer({
         chatId,
         message: messageId,
         data,
         timeout: 10_000,
         fireAndForget: false,
       });
+      return {
+        message: answer.message ?? undefined,
+        alert: answer.alert,
+        url: answer.url ?? undefined,
+      };
     },
     getHistory: async (chatId, limit) => {
       return client.getHistory(chatId, { limit });
@@ -229,12 +266,18 @@ export function createMtcuteWebAdapter(options: {
   };
 }
 
-export function extractInlineButtonsFromMarkup(
-  markup: ParsedReplyMarkup | null | undefined,
-): {
-  readonly rows: InlineButton[][];
+export interface ExtractedMarkupButtons {
+  readonly inlineRows: InlineButton[][];
+  readonly replyRows: InlineButton[][];
+  readonly hideReplyKeyboard: boolean;
+  readonly singleUse: boolean;
+  readonly placeholder?: string;
   readonly rawCallbackBytes: Map<string, Uint8Array>;
-} | null {
+}
+
+export function extractMarkupButtons(
+  markup: ParsedReplyMarkup | null | undefined,
+): ExtractedMarkupButtons | null {
   if (!markup) {
     return null;
   }
@@ -242,47 +285,133 @@ export function extractInlineButtonsFromMarkup(
   const rawCallbackBytes = new Map<string, Uint8Array>();
 
   if (markup.type === 'inline') {
-    const rows: InlineButton[][] = [];
+    const inlineRows: InlineButton[][] = [];
     for (const row of markup.buttons) {
       const mappedRow: InlineButton[] = [];
       for (const btn of row) {
-        if (btn.type._ === 'inlineButtonTypeCallback') {
-          const callbackStr = utf8Decoder.decode(btn.type.data);
-          rawCallbackBytes.set(callbackStr, btn.type.data);
-          mappedRow.push({
-            text: btn.text,
-            callbackData: callbackStr,
-          });
-        } else {
-          mappedRow.push({
-            text: btn.text,
-          });
+        switch (btn.type._) {
+          case 'inlineButtonTypeCallback': {
+            const callbackStr = utf8Decoder.decode(btn.type.data);
+            rawCallbackBytes.set(callbackStr, btn.type.data);
+            mappedRow.push({
+              text: btn.text,
+              kind: 'callback',
+              callbackData: callbackStr,
+              requiresPassword: btn.type.requiresPassword || undefined,
+            });
+            break;
+          }
+          case 'inlineButtonTypeUrl':
+          case 'inlineButtonTypeWebView':
+          case 'inlineButtonTypeUrlAuth':
+          case 'inputInlineButtonTypeUrlAuth': {
+            if (isSafeExternalUrl(btn.type.url)) {
+              mappedRow.push({
+                text: btn.text,
+                kind: 'url',
+                url: btn.type.url.trim(),
+              });
+            }
+            break;
+          }
+          case 'inlineButtonTypeCopy': {
+            const copyText = btn.type.copyText || btn.text;
+            if (copyText.length > 0) {
+              mappedRow.push({
+                text: btn.text,
+                kind: 'copy',
+                copyText,
+              });
+            }
+            break;
+          }
+          // Non-executable / cosmetic types (disabled, game, buy, switch_inline, user_profile) are omitted
+          default:
+            break;
         }
       }
       if (mappedRow.length > 0) {
-        rows.push(mappedRow);
+        inlineRows.push(mappedRow);
       }
     }
-    return rows.length > 0 ? { rows, rawCallbackBytes } : null;
+
+    return inlineRows.length > 0
+      ? {
+          inlineRows,
+          replyRows: [],
+          hideReplyKeyboard: false,
+          singleUse: false,
+          rawCallbackBytes,
+        }
+      : null;
   }
 
   if (markup.type === 'reply') {
-    const rows: InlineButton[][] = [];
+    const replyRows: InlineButton[][] = [];
     for (const row of markup.buttons) {
       const mappedRow: InlineButton[] = [];
       for (const btn of row) {
-        if (btn.text) {
-          mappedRow.push({ text: btn.text });
+        if (btn.type._ === 'buttonTypeDefault') {
+          if (btn.text.trim().length > 0) {
+            mappedRow.push({
+              text: btn.text,
+              kind: 'reply_text',
+            });
+          }
+        } else if (btn.type._ === 'buttonTypeSimpleWebView') {
+          if (isSafeExternalUrl(btn.type.url)) {
+            mappedRow.push({
+              text: btn.text,
+              kind: 'url',
+              url: btn.type.url.trim(),
+            });
+          }
         }
       }
       if (mappedRow.length > 0) {
-        rows.push(mappedRow);
+        replyRows.push(mappedRow);
       }
     }
-    return rows.length > 0 ? { rows, rawCallbackBytes } : null;
+
+    return replyRows.length > 0
+      ? {
+          inlineRows: [],
+          replyRows,
+          hideReplyKeyboard: false,
+          singleUse: Boolean(markup.singleUse),
+          placeholder: markup.placeholder,
+          rawCallbackBytes,
+        }
+      : null;
+  }
+
+  if (markup.type === 'reply_hide') {
+    return {
+      inlineRows: [],
+      replyRows: [],
+      hideReplyKeyboard: true,
+      singleUse: false,
+      rawCallbackBytes,
+    };
   }
 
   return null;
+}
+
+export function extractInlineButtonsFromMarkup(
+  markup: ParsedReplyMarkup | null | undefined,
+): {
+  readonly rows: InlineButton[][];
+  readonly rawCallbackBytes: Map<string, Uint8Array>;
+} | null {
+  const extracted = extractMarkupButtons(markup);
+  if (!extracted) return null;
+  const rows = extracted.inlineRows.length > 0 ? extracted.inlineRows : extracted.replyRows;
+  if (rows.length === 0) return null;
+  return {
+    rows,
+    rawCallbackBytes: extracted.rawCallbackBytes,
+  };
 }
 
 export function mapMtcuteMessageToBotEvent(
@@ -295,17 +424,24 @@ export function mapMtcuteMessageToBotEvent(
 } {
   const isEdited = isEditedOverride ?? msg.editDate !== null;
   const timestamp = msg.editDate?.getTime() ?? msg.date.getTime();
-  const extracted = extractInlineButtonsFromMarkup(msg.markup);
+  const extracted = extractMarkupButtons(msg.markup);
+  const editVersion = isEdited ? (msg.editDate?.getTime() ?? msg.date.getTime()) : 0;
 
   const event: BotMessageEvent = {
-    updateId: `mt-${msg.chat.id}-${msg.id}-${msg.editDate ? msg.editDate.getTime() : 0}`,
+    updateId: `mt-${msg.chat.id}-${msg.id}-${editVersion}`,
     messageId: msg.id,
     chatId: msg.chat.id,
     senderId: msg.sender.id,
     isBotVerified,
     text: msg.text ?? '',
     replyToMessageId: msg.replyToMessage?.id ?? undefined,
-    inlineButtons: extracted?.rows,
+    inlineButtons:
+      extracted && extracted.inlineRows.length > 0 ? extracted.inlineRows : undefined,
+    replyKeyboard:
+      extracted && extracted.replyRows.length > 0 ? extracted.replyRows : undefined,
+    replyKeyboardHide: extracted?.hideReplyKeyboard || undefined,
+    replyKeyboardOneTime: extracted?.singleUse || undefined,
+    replyKeyboardPlaceholder: extracted?.placeholder,
     timestamp,
     isEdited,
   };
@@ -367,7 +503,7 @@ export class MtprotoTransport implements BotTransport {
   private readonly apiId: number;
   private readonly apiHash: string;
   private readonly storageDbName: string;
-  private readonly botIdentity: BotIdentityConfig;
+  private botIdentity: BotIdentityConfig;
   private readonly clientFactory: (opts: {
     readonly apiId: number;
     readonly apiHash: string;
@@ -380,6 +516,14 @@ export class MtprotoTransport implements BotTransport {
   private authState: AuthState = { kind: 'awaiting_consent' };
   private currentUser: UserProfile | null = null;
   private botIdentityVerified = false;
+  private updatesReadiness: UpdatesReadiness = 'idle';
+  private lastUpdatesErrorAr: string | undefined;
+  private lastReceiveErrorAr: string | undefined;
+  private lastReconnectErrorAr: string | undefined;
+  private lastSyncAt: number | undefined;
+  private hadConnectionDrop = false;
+  private updatesStartPromise: Promise<boolean> | null = null;
+  private reconnectPromise: Promise<boolean> | null = null;
 
   private pendingPhoneNumber = '';
   private pendingPhoneCodeHash = '';
@@ -389,7 +533,9 @@ export class MtprotoTransport implements BotTransport {
 
   private readonly rawCallbacksByMsg = new Map<number, Map<string, Uint8Array>>();
   private readonly messageListeners = new Set<(event: BotMessageEvent) => void>();
+  private readonly outgoingMessageListeners = new Set<(event: ChatHistoryMessage) => void>();
   private readonly connectionListeners = new Set<(status: ConnectionStatus) => void>();
+  private readonly healthListeners = new Set<(info: TransportHealthInfo) => void>();
   private readonly authListeners = new Set<(state: AuthState) => void>();
 
   constructor(options: MtprotoTransportOptions) {
@@ -406,6 +552,7 @@ export class MtprotoTransport implements BotTransport {
   async initialize(): Promise<void> {
     if (this.disposed) return;
 
+    // Register all client listeners BEFORE prepare / connect / startUpdatesLoop
     const client = this.ensureClient();
     try {
       await client.prepare();
@@ -424,16 +571,33 @@ export class MtprotoTransport implements BotTransport {
         return;
       }
       const mapped = mapMtcuteErrorToArabic(err);
+      this.lastReconnectErrorAr = mapped.messageAr;
       if (mapped.code === 'NETWORK_ERROR') {
+        this.hadConnectionDrop = true;
         this.setConnectionStatus('reconnecting');
       } else {
-        this.setConnectionStatus('disconnected');
+        this.lastReceiveErrorAr = mapped.messageAr;
+        this.setConnectionStatus('error');
       }
+      this.emitHealth();
     }
   }
 
   getConnectionStatus(): ConnectionStatus {
     return this.connectionStatus;
+  }
+
+  getHealthInfo(): TransportHealthInfo {
+    return {
+      connectionStatus: this.connectionStatus,
+      updatesReadiness: this.updatesReadiness,
+      isUpdatesActive: this.isUpdatesLoopCurrentlyActive(),
+      isBotVerified: this.botIdentityVerified,
+      lastUpdatesErrorAr: this.lastUpdatesErrorAr,
+      lastReceiveErrorAr: this.lastReceiveErrorAr,
+      lastReconnectErrorAr: this.lastReconnectErrorAr,
+      lastSyncAt: this.lastSyncAt,
+    };
   }
 
   getAuthState(): AuthState {
@@ -448,6 +612,78 @@ export class MtprotoTransport implements BotTransport {
     return this.botIdentity;
   }
 
+  setExpectedBotId(botId: number): void {
+    if (!Number.isSafeInteger(botId) || botId <= 0) return;
+    if (this.botIdentity.expectedBotId === botId) return;
+    this.botIdentity = {
+      ...this.botIdentity,
+      expectedBotId: botId,
+    };
+    this.botIdentityVerified = false;
+    this.emitHealth();
+  }
+
+  async trustResolvedBotId(botId: number): Promise<void> {
+    if (this.disposed || !this.currentUser) return;
+    if (!Number.isSafeInteger(botId) || botId <= 0) return;
+
+    const client = this.ensureClient();
+    try {
+      const peer = await client.getPeer(this.botIdentity.botUsername);
+      if (peer.type !== 'user' || peer.isBot === false || peer.id !== botId) {
+        this.botIdentityVerified = false;
+        this.setConnectionStatus('error');
+        this.setAuthState({
+          kind: 'error',
+          code: 'BOT_IDENTITY_MISMATCH',
+          messageAr: `تعذر اعتماد المعرف (${botId}) لأن @${this.botIdentity.botUsername} عاد من Telegram بنوع (${peer.type}) ومعرف (${peer.id}).`,
+          botMismatch: {
+            botUsername: this.botIdentity.botUsername,
+            expectedBotId: this.botIdentity.expectedBotId,
+            resolvedBotId: peer.id,
+            peerType: peer.type,
+            isBot: peer.isBot,
+            resolvedUsername: peer.username,
+          },
+        });
+        this.emitHealth();
+        return;
+      }
+
+      this.botIdentity = {
+        ...this.botIdentity,
+        expectedBotId: botId,
+      };
+      this.botIdentityVerified = true;
+
+      const updatesOk = await this.ensureUpdatesLoopActive();
+      if (!updatesOk) {
+        if (this.connectionStatus !== 'session_expired') {
+          this.setConnectionStatus('error');
+          this.setAuthState({ kind: 'authenticated', user: this.currentUser });
+        }
+        return;
+      }
+
+      this.setConnectionStatus('connected');
+      this.setAuthState({ kind: 'authenticated', user: this.currentUser });
+      this.emitHealth();
+    } catch (err) {
+      if (isTelegramSessionExpiredError(err)) {
+        this.handleSessionExpired();
+        return;
+      }
+      this.lastReceiveErrorAr = `تعذر التحقق من هوية البوت @${this.botIdentity.botUsername} عبر Telegram حالياً.`;
+      this.setConnectionStatus('error');
+      this.setAuthState({
+        kind: 'error',
+        code: 'NETWORK_ERROR',
+        messageAr: `تعذر التحقق من هوية البوت @${this.botIdentity.botUsername} عبر Telegram حالياً. يرجى المحاولة لاحقاً.`,
+      });
+      this.emitHealth();
+    }
+  }
+
   verifyBotIdentity(resolvedBotId: number): boolean {
     return resolvedBotId === this.botIdentity.expectedBotId;
   }
@@ -458,6 +694,95 @@ export class MtprotoTransport implements BotTransport {
       event.chatId === this.botIdentity.expectedBotId &&
       event.senderId === this.botIdentity.expectedBotId
     );
+  }
+
+  async syncUpdates(): Promise<void> {
+    if (this.disposed || !this.currentUser) return;
+    const client = this.ensureClient();
+    const updatesOk = await this.ensureUpdatesLoopActive();
+    if (!updatesOk) {
+      if (this.connectionStatus !== 'session_expired') {
+        this.setConnectionStatus('error');
+      }
+      return;
+    }
+    try {
+      client.catchUpUpdates?.();
+      this.lastSyncAt = Date.now();
+      this.emitHealth();
+    } catch (err) {
+      const mapped = mapMtcuteErrorToArabic(err);
+      this.lastUpdatesErrorAr = `تعذر مزامنة تحديثات Telegram: ${mapped.messageAr}`;
+      this.setConnectionStatus('error');
+      this.emitHealth();
+    }
+  }
+
+  async reconnectAndSync(): Promise<boolean> {
+    if (this.disposed || !this.currentUser) return false;
+    if (this.reconnectPromise) {
+      return this.reconnectPromise;
+    }
+
+    this.reconnectPromise = (async () => {
+      const client = this.ensureClient();
+      try {
+        if (this.connectionStatus !== 'connected') {
+          this.setConnectionStatus('reconnecting');
+        }
+        await client.connect();
+
+        const botCheck = await this.ensureBotVerified();
+        if (!botCheck.ok) {
+          if (botCheck.errorCode === 'BOT_IDENTITY_MISMATCH') {
+            this.setConnectionStatus('error');
+            this.setAuthState({
+              kind: 'error',
+              code: 'BOT_IDENTITY_MISMATCH',
+              messageAr: botCheck.errorMessageAr,
+              botMismatch: botCheck.botMismatch,
+            });
+          } else {
+            this.lastReconnectErrorAr = botCheck.errorMessageAr;
+            this.setConnectionStatus('error');
+          }
+          this.emitHealth();
+          return false;
+        }
+
+        const updatesOk = await this.ensureUpdatesLoopActive();
+        if (!updatesOk) {
+          if (this.connectionStatus !== 'session_expired') {
+            this.setConnectionStatus('error');
+          }
+          this.emitHealth();
+          return false;
+        }
+
+        client.catchUpUpdates?.();
+        this.hadConnectionDrop = false;
+        this.lastReconnectErrorAr = undefined;
+        this.lastReceiveErrorAr = undefined;
+        this.lastSyncAt = Date.now();
+        this.setConnectionStatus('connected');
+        this.emitHealth();
+        return true;
+      } catch (err) {
+        if (isTelegramSessionExpiredError(err)) {
+          this.handleSessionExpired();
+          return false;
+        }
+        const mapped = mapMtcuteErrorToArabic(err);
+        this.lastReconnectErrorAr = mapped.messageAr;
+        this.setConnectionStatus(mapped.code === 'NETWORK_ERROR' ? 'reconnecting' : 'error');
+        this.emitHealth();
+        return false;
+      } finally {
+        this.reconnectPromise = null;
+      }
+    })();
+
+    return this.reconnectPromise;
   }
 
   acceptConsent(): void {
@@ -686,12 +1011,18 @@ export class MtprotoTransport implements BotTransport {
   }
 
   async sendCommand(message: BotOutgoingMessage): Promise<SendMessageResult> {
-    if (this.connectionStatus !== 'connected' || !this.currentUser) {
+    if (
+      this.connectionStatus !== 'connected' ||
+      !this.currentUser ||
+      !this.isUpdatesLoopCurrentlyActive()
+    ) {
       return {
         sent: false,
         uncertain: false,
         errorCode: 'NOT_CONNECTED',
-        errorMessageAr: 'الاتصال بـ Telegram غير متاح حالياً. لا يمكن إرسال الأمر.',
+        errorMessageAr:
+          this.lastUpdatesErrorAr ??
+          'الاتصال بـ Telegram أو استقبال التحديثات غير جاهز حالياً. لا يمكن إرسال الأمر.',
       };
     }
 
@@ -736,12 +1067,18 @@ export class MtprotoTransport implements BotTransport {
     messageId: number,
     button: InlineButton,
   ): Promise<SendMessageResult> {
-    if (this.connectionStatus !== 'connected' || !this.currentUser) {
+    if (
+      this.connectionStatus !== 'connected' ||
+      !this.currentUser ||
+      !this.isUpdatesLoopCurrentlyActive()
+    ) {
       return {
         sent: false,
         uncertain: false,
         errorCode: 'NOT_CONNECTED',
-        errorMessageAr: 'الاتصال بـ Telegram غير متاح حالياً. لا يمكن تنفيذ زر البوت.',
+        errorMessageAr:
+          this.lastUpdatesErrorAr ??
+          'الاتصال بـ Telegram أو استقبال التحديثات غير جاهز حالياً. لا يمكن تنفيذ زر البوت.',
       };
     }
 
@@ -755,6 +1092,52 @@ export class MtprotoTransport implements BotTransport {
       };
     }
 
+    const inferredKind =
+      button.kind ??
+      (button.callbackData !== undefined
+        ? 'callback'
+        : button.url !== undefined
+          ? 'url'
+          : button.copyText !== undefined
+            ? 'copy'
+            : 'unsupported');
+
+    if (inferredKind === 'reply_text') {
+      return this.sendCommand({
+        clientRequestId: `reply-kbd-${messageId}-${Date.now()}`,
+        text: button.text,
+        createdAt: Date.now(),
+      });
+    }
+
+    if (inferredKind === 'url') {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'URL_BUTTON_USE_LINK',
+        errorMessageAr: 'هذا زر رابط خارجي؛ يرجى فتحه مباشرة عبر الرابط الآمن.',
+      };
+    }
+
+    if (inferredKind === 'copy') {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'COPY_BUTTON_USE_CLIPBOARD',
+        errorMessageAr: 'هذا زر نسخ نص؛ يرجى استخدام إجراء النسخ المباشر.',
+      };
+    }
+
+    if (inferredKind === 'unsupported') {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'UNSUPPORTED_BUTTON',
+        errorMessageAr:
+          button.unsupportedReasonAr ?? 'نوع هذا الزر غير مدعوم للتنفيذ من الواجهة.',
+      };
+    }
+
     if (button.callbackData === undefined) {
       return {
         sent: false,
@@ -764,17 +1147,35 @@ export class MtprotoTransport implements BotTransport {
       };
     }
 
+    if (button.requiresPassword) {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'CALLBACK_REQUIRES_PASSWORD',
+        errorMessageAr: 'يتطلب هذا الزر تأكيد كلمة مرور الحساب في تطبيق Telegram الرسمي.',
+      };
+    }
+
     const rawBytes =
       this.rawCallbacksByMsg.get(messageId)?.get(button.callbackData) ??
       utf8Encoder.encode(button.callbackData);
 
     const client = this.ensureClient();
     try {
-      await client.getCallbackAnswer(this.botIdentity.expectedBotId, messageId, rawBytes);
+      const answer = await client.getCallbackAnswer(
+        this.botIdentity.expectedBotId,
+        messageId,
+        rawBytes,
+      );
+      const safeUrl =
+        answer && isSafeExternalUrl(answer.url) ? answer.url!.trim() : undefined;
       return {
         sent: true,
         messageId,
         timestamp: Date.now(),
+        callbackAnswerText: answer?.message,
+        callbackAnswerShowAlert: answer?.alert,
+        callbackAnswerUrl: safeUrl,
       };
     } catch (err) {
       if (isTelegramSessionExpiredError(err)) {
@@ -792,7 +1193,18 @@ export class MtprotoTransport implements BotTransport {
   }
 
   async fetchRecentBotMessages(limit = 20): Promise<readonly BotMessageEvent[]> {
-    if (!this.currentUser || this.connectionStatus !== 'connected') {
+    const history = await this.fetchChatHistory(limit);
+    const botOnly: BotMessageEvent[] = [];
+    for (const item of history) {
+      if (item.isOutgoing) continue;
+      if (!this.isTrustedBotMessage(item)) continue;
+      botOnly.push(item);
+    }
+    return botOnly;
+  }
+
+  async fetchChatHistory(limit = 50): Promise<readonly ChatHistoryMessage[]> {
+    if (!this.currentUser) {
       return [];
     }
 
@@ -803,25 +1215,44 @@ export class MtprotoTransport implements BotTransport {
 
     const client = this.ensureClient();
     const messages = await client.getHistory(this.botIdentity.expectedBotId, limit);
-    const events: BotMessageEvent[] = [];
+    const events: ChatHistoryMessage[] = [];
 
     for (const msg of messages) {
-      if (msg.isOutgoing) continue;
-      if (
-        msg.chat.id !== this.botIdentity.expectedBotId ||
-        msg.sender.id !== this.botIdentity.expectedBotId
-      ) {
+      // Strict chat isolation: ignore any message outside @MinoAmin_bot private chat
+      if (msg.chat.id !== this.botIdentity.expectedBotId) {
         continue;
       }
+
+      if (msg.isOutgoing) {
+        if (msg.sender.id !== this.currentUser.id) {
+          continue;
+        }
+        const mapped = mapMtcuteMessageToBotEvent(msg, this.botIdentityVerified);
+        events.push({
+          ...mapped.event,
+          isOutgoing: true,
+        });
+        continue;
+      }
+
+      if (msg.sender.id !== this.botIdentity.expectedBotId) {
+        continue;
+      }
+
       const mapped = mapMtcuteMessageToBotEvent(msg, this.botIdentityVerified);
       if (mapped.rawCallbackBytes.size > 0) {
         this.rawCallbacksByMsg.set(mapped.event.messageId, mapped.rawCallbackBytes);
       }
       if (this.isTrustedBotMessage(mapped.event)) {
-        events.push(mapped.event);
+        events.push({
+          ...mapped.event,
+          isOutgoing: false,
+        });
       }
     }
 
+    this.lastSyncAt = Date.now();
+    this.emitHealth();
     return events.sort((a, b) => a.messageId - b.messageId);
   }
 
@@ -832,10 +1263,24 @@ export class MtprotoTransport implements BotTransport {
     };
   }
 
+  subscribeOutgoingMessages(listener: (event: ChatHistoryMessage) => void): () => void {
+    this.outgoingMessageListeners.add(listener);
+    return () => {
+      this.outgoingMessageListeners.delete(listener);
+    };
+  }
+
   subscribeConnection(listener: (status: ConnectionStatus) => void): () => void {
     this.connectionListeners.add(listener);
     return () => {
       this.connectionListeners.delete(listener);
+    };
+  }
+
+  subscribeHealth(listener: (info: TransportHealthInfo) => void): () => void {
+    this.healthListeners.add(listener);
+    return () => {
+      this.healthListeners.delete(listener);
     };
   }
 
@@ -869,8 +1314,16 @@ export class MtprotoTransport implements BotTransport {
 
     this.currentUser = null;
     this.botIdentityVerified = false;
+    this.updatesReadiness = 'idle';
+    this.updatesStartPromise = null;
+    this.reconnectPromise = null;
+    this.lastUpdatesErrorAr = undefined;
+    this.lastReceiveErrorAr = undefined;
+    this.lastReconnectErrorAr = undefined;
+    this.hadConnectionDrop = false;
     this.setConnectionStatus('disconnected');
     this.setAuthState({ kind: 'unauthenticated' });
+    this.emitHealth();
 
     if (!remoteRevoked) {
       return {
@@ -900,7 +1353,9 @@ export class MtprotoTransport implements BotTransport {
     }
     this.rawCallbacksByMsg.clear();
     this.messageListeners.clear();
+    this.outgoingMessageListeners.clear();
     this.connectionListeners.clear();
+    this.healthListeners.clear();
     this.authListeners.clear();
   }
 
@@ -915,24 +1370,12 @@ export class MtprotoTransport implements BotTransport {
       storageDbName: this.storageDbName,
     });
 
+    // Listeners are registered BEFORE prepare(), connect(), login, or startUpdatesLoop()
     this.clientUnsubscribers.push(
       client.onNewMessage((msg) => this.handleIncomingMtcuteMessage(msg, false)),
       client.onEditMessage((msg) => this.handleIncomingMtcuteMessage(msg, true)),
-      client.onConnectionState((state) => {
-        if (this.connectionStatus === 'session_expired') return;
-        if (state === 'connected' || state === 'updating') {
-          this.setConnectionStatus(this.currentUser ? 'connected' : 'disconnected');
-        } else if (state === 'connecting') {
-          this.setConnectionStatus(this.currentUser ? 'reconnecting' : 'connecting');
-        } else if (state === 'offline') {
-          this.setConnectionStatus('offline');
-        }
-      }),
-      client.onError((err) => {
-        if (isTelegramSessionExpiredError(err)) {
-          this.handleSessionExpired();
-        }
-      }),
+      client.onConnectionState((state) => this.handleClientConnectionState(state)),
+      client.onError((err) => this.handleClientError(err)),
     );
 
     this.client = client;
@@ -946,18 +1389,124 @@ export class MtprotoTransport implements BotTransport {
     this.clientUnsubscribers = [];
   }
 
+  private isUpdatesLoopCurrentlyActive(): boolean {
+    if (this.updatesReadiness !== 'active') return false;
+    if (this.client?.isUpdatesLoopActive) {
+      return this.client.isUpdatesLoopActive();
+    }
+    return true;
+  }
+
+  private handleClientConnectionState(state: MtcuteConnectionState): void {
+    if (this.connectionStatus === 'session_expired') return;
+    if (this.authState.kind === 'error' && this.authState.code === 'BOT_IDENTITY_MISMATCH') {
+      return;
+    }
+
+    if (state === 'connecting') {
+      if (this.currentUser) {
+        this.hadConnectionDrop = true;
+        this.setConnectionStatus('reconnecting');
+      } else {
+        this.setConnectionStatus('connecting');
+      }
+      this.emitHealth();
+      return;
+    }
+
+    if (state === 'offline') {
+      this.hadConnectionDrop = true;
+      this.lastReconnectErrorAr = 'انقطع الاتصال بخوادم Telegram. جارٍ انتظار استعادة الشبكة...';
+      this.setConnectionStatus('offline');
+      this.emitHealth();
+      return;
+    }
+
+    if (state === 'connected' || state === 'updating') {
+      if (!this.currentUser) {
+        this.setConnectionStatus('disconnected');
+        this.emitHealth();
+        return;
+      }
+
+      // Never report "connected" unless bot identity AND updates reception are verified active
+      if (!this.botIdentityVerified || !this.isUpdatesLoopCurrentlyActive()) {
+        void this.reconnectAndSync();
+        return;
+      }
+
+      this.lastReconnectErrorAr = undefined;
+      this.lastSyncAt = Date.now();
+      this.setConnectionStatus('connected');
+      if (this.hadConnectionDrop) {
+        this.hadConnectionDrop = false;
+        this.client?.catchUpUpdates?.();
+      }
+      this.emitHealth();
+    }
+  }
+
+  private handleClientError(err: Error): void {
+    if (isTelegramSessionExpiredError(err)) {
+      this.handleSessionExpired();
+      return;
+    }
+
+    const mapped = mapMtcuteErrorToArabic(err);
+    const rawMsg = err?.message ?? '';
+    const isUpdatesError = /update|getstate|getdifference|loop|pts|seq|qts/i.test(rawMsg);
+    const loopStopped = Boolean(this.client?.isUpdatesLoopActive && !this.client.isUpdatesLoopActive());
+
+    if (isUpdatesError || (this.currentUser && loopStopped && this.updatesReadiness === 'active')) {
+      this.updatesReadiness = 'error';
+      this.lastUpdatesErrorAr = `خطأ في حلقة استقبال تحديثات Telegram: ${mapped.messageAr}`;
+      if (this.currentUser) {
+        this.setConnectionStatus('error');
+      }
+    } else if (mapped.code === 'NETWORK_ERROR') {
+      this.hadConnectionDrop = true;
+      this.lastReconnectErrorAr = mapped.messageAr;
+      if (this.currentUser) {
+        this.setConnectionStatus('reconnecting');
+      }
+    } else {
+      this.lastReceiveErrorAr = `خطأ في اتصال Telegram: ${mapped.messageAr}`;
+      if (this.currentUser && this.connectionStatus !== 'connected') {
+        this.setConnectionStatus('error');
+      }
+    }
+
+    this.emitHealth();
+  }
+
   private handleIncomingMtcuteMessage(
     msg: MtprotoClientMessageLike,
     isEdited: boolean,
   ): void {
-    if (msg.isOutgoing) {
+    // Strict chat isolation
+    if (msg.chat.id !== this.botIdentity.expectedBotId) {
       return;
     }
-    if (
-      msg.chat.id !== this.botIdentity.expectedBotId ||
-      msg.sender.id !== this.botIdentity.expectedBotId ||
-      !this.botIdentityVerified
-    ) {
+
+    if (!this.botIdentityVerified) {
+      return;
+    }
+
+    if (msg.isOutgoing) {
+      if (this.currentUser && msg.sender.id === this.currentUser.id) {
+        const { event } = mapMtcuteMessageToBotEvent(msg, this.botIdentityVerified, isEdited);
+        const outgoingEvent: ChatHistoryMessage = {
+          ...event,
+          isOutgoing: true,
+        };
+        for (const listener of this.outgoingMessageListeners) {
+          listener(outgoingEvent);
+        }
+      }
+      return;
+    }
+
+    if (msg.sender.id !== this.botIdentity.expectedBotId) {
       return;
     }
 
@@ -974,9 +1523,61 @@ export class MtprotoTransport implements BotTransport {
       return;
     }
 
+    this.lastSyncAt = Date.now();
+    this.lastReceiveErrorAr = undefined;
     for (const listener of this.messageListeners) {
       listener(event);
     }
+    this.emitHealth();
+  }
+
+  private async ensureUpdatesLoopActive(): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.updatesStartPromise) {
+      return this.updatesStartPromise;
+    }
+
+    const client = this.ensureClient();
+    this.updatesStartPromise = (async () => {
+      this.updatesReadiness = 'starting';
+      this.emitHealth();
+
+      try {
+        await client.startUpdatesLoop();
+        const isActive = client.isUpdatesLoopActive ? client.isUpdatesLoopActive() : true;
+        if (!isActive) {
+          this.updatesReadiness = 'error';
+          this.lastUpdatesErrorAr =
+            'فشل تفعيل حلقة استقبال تحديثات Telegram الفورية. يرجى إعادة المحاولة.';
+          this.emitHealth();
+          return false;
+        }
+
+        this.updatesReadiness = 'active';
+        this.lastUpdatesErrorAr = undefined;
+        this.lastReceiveErrorAr = undefined;
+        this.lastSyncAt = Date.now();
+        this.emitHealth();
+        return true;
+      } catch (err) {
+        if (isTelegramSessionExpiredError(err)) {
+          this.handleSessionExpired();
+          return false;
+        }
+        const mapped = mapMtcuteErrorToArabic(err);
+        this.updatesReadiness = 'error';
+        this.lastUpdatesErrorAr =
+          mapped.code !== 'UNKNOWN_ERROR'
+            ? `تعذر بدء استقبال تحديثات Telegram: ${mapped.messageAr}`
+            : 'تعذر بدء استقبال تحديثات Telegram الفورية. تحقق من الاتصال وأعد المحاولة.';
+        this.emitHealth();
+        return false;
+      } finally {
+        this.updatesStartPromise = null;
+      }
+    })();
+
+    return this.updatesStartPromise;
   }
 
   private async completeAuthentication(user: MtprotoClientUserLike): Promise<void> {
@@ -987,27 +1588,55 @@ export class MtprotoTransport implements BotTransport {
     };
     this.currentUser = profile;
 
-    const client = this.ensureClient();
-    await client.startUpdatesLoop().catch(() => undefined);
-
+    // 1. Verify bot identity BEFORE dispatching/accepting updates so no verified message is dropped
     const botCheck = await this.ensureBotVerified();
-    if (!botCheck.ok && botCheck.errorCode === 'BOT_IDENTITY_MISMATCH') {
+    if (!botCheck.ok) {
+      if (botCheck.errorCode === 'BOT_IDENTITY_MISMATCH') {
+        this.setConnectionStatus('error');
+        this.setAuthState({
+          kind: 'error',
+          code: 'BOT_IDENTITY_MISMATCH',
+          messageAr: botCheck.errorMessageAr,
+          botMismatch: botCheck.botMismatch,
+        });
+        this.emitHealth();
+        return;
+      }
+
+      this.lastReceiveErrorAr = botCheck.errorMessageAr;
       this.setConnectionStatus('error');
-      this.setAuthState({
-        kind: 'error',
-        code: 'BOT_IDENTITY_MISMATCH',
-        messageAr: botCheck.errorMessageAr,
-      });
+      this.setAuthState({ kind: 'authenticated', user: profile });
+      this.emitHealth();
       return;
     }
 
+    // 2. Start & verify Telegram updates loop (never swallow errors)
+    const updatesOk = await this.ensureUpdatesLoopActive();
+    if (!updatesOk) {
+      if (this.connectionStatus !== 'session_expired') {
+        this.setConnectionStatus('error');
+        this.setAuthState({ kind: 'authenticated', user: profile });
+      }
+      this.emitHealth();
+      return;
+    }
+
+    // 3. Only mark fully connected when BOTH sending (bot verified) AND receiving (updates active) are ready
+    this.hadConnectionDrop = false;
+    this.lastReconnectErrorAr = undefined;
     this.setConnectionStatus('connected');
     this.setAuthState({ kind: 'authenticated', user: profile });
+    this.emitHealth();
   }
 
   private async ensureBotVerified(): Promise<
     | { readonly ok: true }
-    | { readonly ok: false; readonly errorCode: string; readonly errorMessageAr: string }
+    | {
+        readonly ok: false;
+        readonly errorCode: string;
+        readonly errorMessageAr: string;
+        readonly botMismatch?: BotIdentityMismatchInfo;
+      }
   > {
     if (this.botIdentityVerified) {
       return { ok: true };
@@ -1022,28 +1651,46 @@ export class MtprotoTransport implements BotTransport {
         !this.verifyBotIdentity(peer.id)
       ) {
         this.botIdentityVerified = false;
+        const { botUsername, expectedBotId } = this.botIdentity;
+        let reasonAr = `فشل التحقق الصارم من المعرف الرقمي للبوت @${botUsername} (المتوقع: ${expectedBotId}، الفعلي من Telegram: ${peer.id}). تم إيقاف المراسلة حمايةً لحسابك.`;
+        if (peer.type !== 'user') {
+          reasonAr = `فشل التحقق الصارم من هوية @${botUsername}: الحساب المعاد من Telegram نوعه (${peer.type}) وليس حساب بوت، والمعرف العائد هو (${peer.id}) بدلاً من (${expectedBotId}). تم إيقاف المراسلة حمايةً لحسابك.`;
+        } else if (peer.isBot === false) {
+          reasonAr = `فشل التحقق الصارم من هوية @${botUsername}: الحساب المعاد (${peer.id}) ليس بوت Telegram (isBot = false). تم إيقاف المراسلة حمايةً لحسابك.`;
+        }
         return {
           ok: false,
           errorCode: 'BOT_IDENTITY_MISMATCH',
-          errorMessageAr:
-            'فشل التحقق الصارم من المعرف الرقمي للبوت @MinoAmin_bot (7549376493). تم إيقاف المراسلة حمايةً لحسابك.',
+          errorMessageAr: reasonAr,
+          botMismatch: {
+            botUsername,
+            expectedBotId,
+            resolvedBotId: peer.id,
+            peerType: peer.type,
+            isBot: peer.isBot,
+            resolvedUsername: peer.username,
+          },
         };
       }
       this.botIdentityVerified = true;
       return { ok: true };
     } catch (err) {
+      if (isTelegramSessionExpiredError(err)) {
+        this.handleSessionExpired();
+      }
       const mapped = mapMtcuteErrorToArabic(err);
       return {
         ok: false,
         errorCode: mapped.code,
         errorMessageAr:
-          'تعذر التحقق من هوية البوت @MinoAmin_bot عبر Telegram حالياً. يرجى المحاولة لاحقاً.',
+          `تعذر التحقق من هوية البوت @${this.botIdentity.botUsername} عبر Telegram حالياً. يرجى المحاولة لاحقاً.`,
       };
     }
   }
 
   private handleSessionExpired(): void {
     this.botIdentityVerified = false;
+    this.updatesReadiness = 'idle';
     this.setConnectionStatus('session_expired');
     if (this.authState.kind !== 'authenticated') {
       const mapped = mapMtcuteErrorToArabic('AUTH_KEY_UNREGISTERED');
@@ -1053,6 +1700,7 @@ export class MtprotoTransport implements BotTransport {
         messageAr: mapped.messageAr,
       });
     }
+    this.emitHealth();
   }
 
   private cancelPendingQrFlow(): void {
@@ -1071,6 +1719,14 @@ export class MtprotoTransport implements BotTransport {
     this.connectionStatus = status;
     for (const listener of this.connectionListeners) {
       listener(status);
+    }
+    this.emitHealth();
+  }
+
+  private emitHealth(): void {
+    const info = this.getHealthInfo();
+    for (const listener of this.healthListeners) {
+      listener(info);
     }
   }
 
