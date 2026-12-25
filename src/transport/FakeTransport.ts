@@ -1,12 +1,16 @@
 import { CARTE_INTERNET_CATALOG } from '../protocol/types';
 import { mapTelegramAuthErrorToArabic } from '../utils/authErrors';
-import { DEFAULT_MINOAMIN_BOT_ID } from '../utils/config';
 import type {
   AuthState,
+  BotDialogCandidate,
   BotIdentityConfig,
   BotMessageEvent,
   BotOutgoingMessage,
+  BotSearchResult,
+  BotSelectionResult,
+  BotSelectionTarget,
   BotTransport,
+  BotVerificationState,
   ChatHistoryMessage,
   ConnectionStatus,
   InlineButton,
@@ -15,6 +19,58 @@ import type {
   TransportHealthInfo,
   UserProfile,
 } from './BotTransport';
+
+const SIM_DEFAULT_BOT_ID = 7549376493;
+
+const SIMULATED_PEERS: ReadonlyArray<{
+  readonly id: number;
+  readonly displayName: string;
+  readonly username: string;
+  readonly isBot: boolean;
+  readonly isTelegramVerified: boolean;
+  readonly inDialogs: boolean;
+}> = [
+  {
+    id: 7549376493,
+    displayName: 'بوت التعبئة السريع (محاكاة)',
+    username: 'MinoAmin_bot',
+    isBot: true,
+    isTelegramVerified: true,
+    inDialogs: true,
+  },
+  {
+    id: 8123456789,
+    displayName: 'بوت فليكسي برو (محاكاة)',
+    username: 'FlexyPro_bot',
+    isBot: true,
+    isTelegramVerified: false,
+    inDialogs: true,
+  },
+  {
+    id: 9234567890,
+    displayName: 'بوت كروت الإنترنت (محاكاة)',
+    username: 'NetCardsDZ_bot',
+    isBot: true,
+    isTelegramVerified: false,
+    inDialogs: false,
+  },
+  {
+    id: 555666777,
+    displayName: 'أحمد (مستخدم شخصي)',
+    username: 'ahmed_user',
+    isBot: false,
+    isTelegramVerified: false,
+    inDialogs: true,
+  },
+  {
+    id: 444555666,
+    displayName: 'حساب غير بوت مشابه للاسم',
+    username: 'fake_flexy_user',
+    isBot: false,
+    isTelegramVerified: false,
+    inDialogs: false,
+  },
+];
 
 export type FakeBotScenario =
   | 'success'
@@ -36,8 +92,10 @@ export type FakeBotScenario =
   | 'duplicate_update';
 
 export interface FakeTransportOptions {
-  readonly expectedBotId?: number;
-  readonly botUsername?: string;
+  readonly expectedBotId?: number | null;
+  readonly botUsername?: string | null;
+  readonly botDisplayName?: string | null;
+  readonly requireBotSelection?: boolean;
   readonly initialUser?: UserProfile | null;
   readonly initialConnectionStatus?: ConnectionStatus;
   readonly defaultScenario?: FakeBotScenario;
@@ -56,7 +114,9 @@ interface FakeFlowContext {
 
 export class FakeTransport implements BotTransport {
   readonly isSimulated = true;
-  private readonly botIdentity: BotIdentityConfig;
+  private botIdentity: BotIdentityConfig;
+  private botIdentityVerified: boolean;
+  private botVerificationState: BotVerificationState;
   private connectionStatus: ConnectionStatus;
   private authState: AuthState;
   private currentUser: UserProfile | null;
@@ -66,6 +126,7 @@ export class FakeTransport implements BotTransport {
   private requireFake2FA = false;
   private pendingPhoneNumber = '';
   private qrRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private qrFlowSeq = 0;
 
   private nextMessageId = 1000;
   private nextUpdateSeq = 1;
@@ -82,16 +143,39 @@ export class FakeTransport implements BotTransport {
   private readonly authListeners = new Set<(state: AuthState) => void>();
 
   constructor(options: FakeTransportOptions = {}) {
-    this.botIdentity = {
-      expectedBotId: options.expectedBotId ?? DEFAULT_MINOAMIN_BOT_ID,
-      botUsername: options.botUsername ?? 'MinoAmin_bot',
-    };
+    const startUnselected = Boolean(options.requireBotSelection && !options.expectedBotId);
+    if (startUnselected) {
+      this.botIdentity = {
+        expectedBotId: null,
+        botUsername: null,
+        displayName: null,
+      };
+      this.botIdentityVerified = false;
+      this.botVerificationState = 'none';
+    } else {
+      const id = options.expectedBotId ?? SIM_DEFAULT_BOT_ID;
+      const username = options.botUsername
+        ? options.botUsername.trim().replace(/^@+/, '') || null
+        : 'MinoAmin_bot';
+      const displayName =
+        options.botDisplayName ??
+        SIMULATED_PEERS.find((p) => p.id === id)?.displayName ??
+        (username ? `@${username}` : `Bot ${id}`);
+      this.botIdentity = {
+        expectedBotId: id,
+        botUsername: username,
+        displayName,
+      };
+      this.botIdentityVerified = true;
+      this.botVerificationState = 'verified';
+    }
     this.currentUser =
       options.initialUser === undefined
         ? { id: 100001, displayName: 'مستخدم تجريبي', username: 'demo_user' }
         : options.initialUser;
     this.connectionStatus =
-      options.initialConnectionStatus ?? (this.currentUser ? 'connected' : 'disconnected');
+      options.initialConnectionStatus ??
+      (this.currentUser && this.botIdentityVerified ? 'connected' : 'disconnected');
     this.authState = this.currentUser
       ? { kind: 'authenticated', user: this.currentUser }
       : { kind: 'awaiting_consent' };
@@ -178,8 +262,12 @@ export class FakeTransport implements BotTransport {
 
   async startQrLogin(): Promise<void> {
     this.clearQrTimer();
+    const seq = ++this.qrFlowSeq;
     this.simulateAuthState({ kind: 'qr_loading' });
     await new Promise((resolve) => setTimeout(resolve, 120));
+    if (seq !== this.qrFlowSeq) {
+      return;
+    }
     const token = Math.random().toString(36).slice(2, 14);
     const expiresAt = Date.now() + 30_000;
     this.simulateAuthState({
@@ -188,13 +276,14 @@ export class FakeTransport implements BotTransport {
       expiresAt,
     });
     this.qrRefreshTimer = setTimeout(() => {
-      if (this.authState.kind === 'qr_ready') {
+      if (seq === this.qrFlowSeq && this.authState.kind === 'qr_ready') {
         void this.startQrLogin();
       }
     }, 30_000);
   }
 
   cancelQrLogin(): void {
+    this.qrFlowSeq++;
     this.clearQrTimer();
     this.simulateAuthState({ kind: 'unauthenticated' });
   }
@@ -266,12 +355,13 @@ export class FakeTransport implements BotTransport {
   }
 
   getHealthInfo(): TransportHealthInfo {
-    const isConnected = this.connectionStatus === 'connected';
+    const isConnected = this.connectionStatus === 'connected' && this.botIdentityVerified;
     return {
       connectionStatus: this.connectionStatus,
       updatesReadiness: isConnected ? 'active' : 'idle',
       isUpdatesActive: isConnected,
-      isBotVerified: true,
+      isBotVerified: this.botIdentityVerified,
+      botVerificationState: this.botVerificationState,
       lastSyncAt: Date.now(),
     };
   }
@@ -281,7 +371,7 @@ export class FakeTransport implements BotTransport {
   }
 
   async reconnectAndSync(): Promise<boolean> {
-    if (this.currentUser) {
+    if (this.currentUser && this.botIdentityVerified) {
       this.simulateConnectionStatus('connected');
       return true;
     }
@@ -300,11 +390,202 @@ export class FakeTransport implements BotTransport {
     return this.botIdentity;
   }
 
+  async listDialogBots(): Promise<BotSearchResult> {
+    if (!this.currentUser) {
+      return {
+        ok: false,
+        bots: [],
+        errorMessageAr: 'يجب تسجيل الدخول أولاً لعرض البوتات.',
+      };
+    }
+    const bots: BotDialogCandidate[] = SIMULATED_PEERS.filter(
+      (p) => p.inDialogs && p.isBot,
+    ).map((p) => ({
+      id: p.id,
+      displayName: p.displayName,
+      username: p.username,
+      isBot: true,
+      isTelegramVerified: p.isTelegramVerified,
+      source: 'dialog',
+    }));
+    return { ok: true, bots };
+  }
+
+  async searchTelegramBots(query: string): Promise<BotSearchResult> {
+    if (!this.currentUser) {
+      return {
+        ok: false,
+        bots: [],
+        errorMessageAr: 'يجب تسجيل الدخول أولاً قبل البحث.',
+      };
+    }
+    const q = query.trim().replace(/^@+/, '').toLowerCase();
+    if (q.length < 2) {
+      return {
+        ok: false,
+        bots: [],
+        errorMessageAr: 'أدخل حرفين على الأقل للبحث عن بوت.',
+      };
+    }
+    const bots: BotDialogCandidate[] = SIMULATED_PEERS.filter(
+      (p) =>
+        p.isBot &&
+        (p.username.toLowerCase().includes(q) || p.displayName.toLowerCase().includes(q)),
+    ).map((p) => ({
+      id: p.id,
+      displayName: p.displayName,
+      username: p.username,
+      isBot: true,
+      isTelegramVerified: p.isTelegramVerified,
+      source: 'search',
+    }));
+    return { ok: true, bots };
+  }
+
+  async resolveBotByUsername(username: string): Promise<BotSelectionResult> {
+    if (!this.currentUser) {
+      return {
+        ok: false,
+        errorCode: 'NOT_AUTHENTICATED',
+        errorMessageAr: 'يجب تسجيل الدخول أولاً.',
+      };
+    }
+    const cleaned = username.trim().replace(/^@+/, '');
+    if (!/^[a-zA-Z0-9_]{3,64}$/.test(cleaned)) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_USERNAME',
+        errorMessageAr: 'اسم المستخدم غير صالح. استخدم حروفاً إنجليزية أو أرقاماً أو (_).',
+      };
+    }
+    const found = SIMULATED_PEERS.find(
+      (p) => p.username.toLowerCase() === cleaned.toLowerCase(),
+    );
+    if (!found) {
+      return {
+        ok: false,
+        errorCode: 'BOT_NOT_FOUND',
+        errorMessageAr: `لم يُعثر على البوت @${cleaned} في وضع المحاكاة. جرّب MinoAmin_bot أو FlexyPro_bot أو NetCardsDZ_bot.`,
+      };
+    }
+    if (!found.isBot) {
+      return {
+        ok: false,
+        errorCode: 'NOT_A_BOT',
+        errorMessageAr: `الحساب @${found.username} ليس بوت Telegram. لا يُسمح بإرسال الأوامر إلى حساب شخصي.`,
+      };
+    }
+    return {
+      ok: true,
+      bot: {
+        id: found.id,
+        displayName: found.displayName,
+        username: found.username,
+        isTelegramVerified: found.isTelegramVerified,
+        source: 'manual',
+        verifiedAt: Date.now(),
+      },
+    };
+  }
+
+  async selectBot(target: BotSelectionTarget): Promise<BotSelectionResult> {
+    if (!this.currentUser) {
+      return {
+        ok: false,
+        errorCode: 'NOT_AUTHENTICATED',
+        errorMessageAr: 'يجب تسجيل الدخول أولاً قبل اختيار البوت.',
+      };
+    }
+    const cleanedUsername = target.username?.trim().replace(/^@+/, '').toLowerCase();
+    const found = SIMULATED_PEERS.find((p) => {
+      if (target.id !== undefined && p.id === target.id) return true;
+      if (cleanedUsername && p.username.toLowerCase() === cleanedUsername) return true;
+      return false;
+    });
+    if (!found) {
+      this.botVerificationState = 'error';
+      this.emitHealth();
+      return {
+        ok: false,
+        errorCode: 'BOT_NOT_FOUND',
+        errorMessageAr: 'لم يُعثر على البوت المطلوب في دليل المحاكاة.',
+      };
+    }
+    if (!found.isBot) {
+      this.botVerificationState = 'mismatch';
+      this.emitHealth();
+      return {
+        ok: false,
+        errorCode: 'NOT_A_BOT',
+        errorMessageAr: `الحساب @${found.username} ليس بوت Telegram.`,
+      };
+    }
+    if (
+      target.expectedBotId !== undefined &&
+      target.expectedBotId > 0 &&
+      found.id !== target.expectedBotId
+    ) {
+      this.botVerificationState = 'mismatch';
+      this.emitHealth();
+      return {
+        ok: false,
+        errorCode: 'BOT_IDENTITY_MISMATCH',
+        errorMessageAr: `عدم تطابق المعرف الرقمي للبوت @${found.username}: المتوقع (${target.expectedBotId}) والفعلي (${found.id}).`,
+        botMismatch: {
+          botUsername: found.username,
+          expectedBotId: target.expectedBotId,
+          resolvedBotId: found.id,
+          peerType: 'user',
+          isBot: true,
+          resolvedUsername: found.username,
+        },
+      };
+    }
+
+    this.flowContexts.clear();
+    this.botIdentity = {
+      expectedBotId: found.id,
+      botUsername: found.username,
+      displayName: found.displayName,
+    };
+    this.botIdentityVerified = true;
+    this.botVerificationState = 'verified';
+    this.simulateConnectionStatus('connected');
+
+    return {
+      ok: true,
+      bot: {
+        id: found.id,
+        displayName: found.displayName,
+        username: found.username,
+        isTelegramVerified: found.isTelegramVerified,
+        source: target.source ?? 'dialog',
+        verifiedAt: Date.now(),
+      },
+    };
+  }
+
+  clearSelectedBot(): void {
+    this.flowContexts.clear();
+    this.botIdentity = {
+      expectedBotId: null,
+      botUsername: null,
+      displayName: null,
+    };
+    this.botIdentityVerified = false;
+    this.botVerificationState = 'none';
+    this.simulateConnectionStatus('disconnected');
+  }
+
   verifyBotIdentity(resolvedBotId: number): boolean {
+    if (this.botIdentity.expectedBotId === null) return false;
     return resolvedBotId === this.botIdentity.expectedBotId;
   }
 
   isTrustedBotMessage(event: BotMessageEvent): boolean {
+    if (this.botIdentity.expectedBotId === null || !this.botIdentityVerified) {
+      return false;
+    }
     return (
       event.isBotVerified &&
       event.chatId === this.botIdentity.expectedBotId &&
@@ -313,6 +594,15 @@ export class FakeTransport implements BotTransport {
   }
 
   async sendCommand(message: BotOutgoingMessage): Promise<SendMessageResult> {
+    if (!this.botIdentityVerified || this.botIdentity.expectedBotId === null) {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'BOT_NOT_SELECTED',
+        errorMessageAr: 'يرجى اختيار بوت التعبئة والتحقق من هويته أولاً قبل إرسال أي أمر.',
+      };
+    }
+
     if (this.connectionStatus !== 'connected') {
       return {
         sent: false,
@@ -333,12 +623,13 @@ export class FakeTransport implements BotTransport {
       };
     }
 
+    const activeBotId = this.botIdentity.expectedBotId;
     const outgoingMessageId = this.nextMessageId++;
     const sentTimestamp = Date.now();
     const outgoingChatMsg: ChatHistoryMessage = {
       updateId: `fake-out-${outgoingMessageId}`,
       messageId: outgoingMessageId,
-      chatId: this.botIdentity.expectedBotId,
+      chatId: activeBotId,
       senderId: this.currentUser?.id ?? 100001,
       isOutgoing: true,
       isBotVerified: true,
@@ -351,7 +642,7 @@ export class FakeTransport implements BotTransport {
     for (const listener of this.outgoingMessageListeners) {
       listener(outgoingChatMsg);
     }
-    this.scheduleCommandResponse(outgoingMessageId, message.text.trim());
+    this.scheduleCommandResponse(outgoingMessageId, message.text.trim(), activeBotId);
 
     return {
       sent: true,
@@ -543,15 +834,17 @@ export class FakeTransport implements BotTransport {
       isEdited?: boolean;
     },
   ): BotMessageEvent {
+    const activeBotId = this.botIdentity.expectedBotId ?? 0;
+    const chatId = partial.chatId ?? activeBotId;
+    const senderId = partial.senderId ?? activeBotId;
     const event: BotMessageEvent = {
       updateId: partial.updateId ?? `fake-upd-${this.nextUpdateSeq++}`,
       messageId: partial.messageId ?? this.nextMessageId++,
-      chatId: partial.chatId ?? this.botIdentity.expectedBotId,
-      senderId: partial.senderId ?? this.botIdentity.expectedBotId,
+      chatId,
+      senderId,
       isBotVerified:
         partial.isBotVerified ??
-        ((partial.senderId ?? this.botIdentity.expectedBotId) === this.botIdentity.expectedBotId &&
-          (partial.chatId ?? this.botIdentity.expectedBotId) === this.botIdentity.expectedBotId),
+        (activeBotId > 0 && senderId === activeBotId && chatId === activeBotId),
       text: partial.text,
       replyToMessageId: partial.replyToMessageId,
       inlineButtons: partial.inlineButtons,
@@ -592,8 +885,11 @@ export class FakeTransport implements BotTransport {
   async logout(): Promise<LogoutResult> {
     this.clearTimers();
     this.clearQrTimer();
+    this.flowContexts.clear();
+    this.messageHistory.length = 0;
+    this.chatHistory.length = 0;
     this.currentUser = null;
-    this.simulateConnectionStatus('disconnected');
+    this.clearSelectedBot();
     this.simulateAuthState({ kind: 'unauthenticated' });
 
     if (this.remoteLogoutShouldFail) {
@@ -639,7 +935,7 @@ export class FakeTransport implements BotTransport {
       username,
     };
     this.currentUser = user;
-    this.simulateConnectionStatus('connected');
+    this.simulateConnectionStatus(this.botIdentityVerified ? 'connected' : 'disconnected');
     this.simulateAuthState({ kind: 'authenticated', user });
   }
 
@@ -650,7 +946,11 @@ export class FakeTransport implements BotTransport {
     }
   }
 
-  private scheduleCommandResponse(outgoingMessageId: number, commandText: string): void {
+  private scheduleCommandResponse(
+    outgoingMessageId: number,
+    commandText: string,
+    targetBotId: number,
+  ): void {
     const delay = Math.max(5, this.replyDelayMs);
 
     if (this.scenario === 'timeout') {
@@ -658,9 +958,14 @@ export class FakeTransport implements BotTransport {
     }
 
     if (commandText === '/start') {
+      const botLabel = this.botIdentity.botUsername
+        ? `@${this.botIdentity.botUsername}`
+        : this.botIdentity.displayName ?? `Bot ${targetBotId}`;
       this.schedule(() => {
         this.injectBotMessage({
-          text: 'مرحباً بك في بوت @MinoAmin_bot! اختر الخدمة من القائمة أو أرسل الرقم والمبلغ مباشرة.',
+          chatId: targetBotId,
+          senderId: targetBotId,
+          text: `مرحباً بك في بوت ${botLabel} (وضع المحاكاة المحلي)! اختر الخدمة من القائمة أو أرسل الرقم والمبلغ مباشرة.`,
           replyToMessageId: outgoingMessageId,
           replyKeyboard: [
             [
@@ -817,7 +1122,7 @@ export class FakeTransport implements BotTransport {
       return;
     }
 
-    // Standard @MinoAmin_bot behavior: Reply asking ✅ تأكيد الطلب
+    // Standard simulated recharge bot behavior: Reply asking ✅ تأكيد الطلب
     this.schedule(() => {
       const confirmMsg = this.injectBotMessage({
         text: `تأكيد طلب التعبئة للرقم ${phone ?? ''} بمبلغ ${amount ?? ''} دج؟`,

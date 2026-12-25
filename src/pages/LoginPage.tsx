@@ -17,7 +17,10 @@ import { useAppContext } from '../app/AppContext';
 import { QrCodeCanvas } from '../components/auth/QrCodeCanvas';
 import { PWAInstallButton } from '../components/common/PWAInstallButton';
 import { BrandMark } from '../components/layout/AppShell';
-import { StateNoticePanel } from '../components/status/StatusIndicators';
+import {
+  ModeIndicatorBanner,
+  StateNoticePanel,
+} from '../components/status/StatusIndicators';
 import type { AuthMethod } from '../transport/BotTransport';
 import { FakeTransport } from '../transport/FakeTransport';
 
@@ -42,6 +45,7 @@ export function LoginPage() {
     setTheme,
     acceptConsentAndContinue,
     trustResolvedBotId,
+    clearSelectedBot,
     performLogout,
     lastLogoutResult,
     clearLastLogoutResult,
@@ -138,16 +142,22 @@ export function LoginPage() {
 
       <main className="flex-1 flex items-center justify-center p-4 lg:p-8">
         <div className="w-full max-w-2xl space-y-5">
+          <ModeIndicatorBanner isSimulated={Boolean(transport.isSimulated)} />
+
           {accounts.length > 0 && (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+              <div className="flex flex-wrap items-center gap-2 text-slate-700 dark:text-slate-300">
                 <span className="text-slate-500 dark:text-slate-400">الحساب المحدد حالياً:</span>
                 <span className="font-bold text-slate-900 dark:text-slate-100">
                   {activeAccount.label}
                 </span>
                 <span className="text-slate-400">·</span>
                 <span className="ltr-digits font-mono text-slate-600 dark:text-slate-300">
-                  @{runtimeConfig.botUsername}
+                  {runtimeConfig.botUsername
+                    ? `@${runtimeConfig.botUsername}`
+                    : runtimeConfig.expectedBotId !== null
+                      ? `ID: ${runtimeConfig.expectedBotId}`
+                      : 'لم يُختر بوت بعد'}
                 </span>
               </div>
               <button
@@ -183,8 +193,7 @@ export function LoginPage() {
                 تسجيل الدخول بحساب Telegram الشخصي
               </h1>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                أداة ويب لتسهيل إرسال طلبات التعبئة وبطاقات الإنترنت إلى البوت{' '}
-                <span className="ltr-digits font-semibold">@MinoAmin_bot</span> مباشرة من حسابك الشخصي.
+                أداة ويب لتسهيل التواصل مع بوت التعبئة الخاص بك مباشرة من حسابك الشخصي، مع اختيار البوت والتحقق من هويته الرقمية بعد تسجيل الدخول.
               </p>
             </div>
 
@@ -198,9 +207,9 @@ export function LoginPage() {
                   <ul className="space-y-2 text-sm text-slate-700 dark:text-slate-300 list-disc pr-5 leading-relaxed">
                     <li>يستخدم التطبيق واجهة Telegram API (MTProto) للاتصال بحسابك الشخصي مباشرة.</li>
                     <li>ينشئ التطبيق جلسة Telegram مستقلة وخاصة بك وحدك دون مشاركة مع أي مستخدم آخر.</li>
-                    <li>تُحفظ الجلسة محلياً داخل متصفحك فقط (IndexedDB)، ولا تُرسل إلى أي خادم تابع لنا.</li>
+                    <li>تُحفظ الجلسة واختيار البوت محلياً داخل متصفحك فقط (IndexedDB)، ولا تُرسل إلى أي خادم مركزي.</li>
                     <li>لا يطلب التطبيق رمز بوت (Bot Token) ولا يُنشئ نظام أرصدة أو عمولات موازٍ.</li>
-                    <li>يقتصر الوصول على محادثة البوت <span className="ltr-digits font-semibold">@MinoAmin_bot</span> بعد التحقق من معرفه الرقمي، ولا تُعرض محادثاتك الأخرى.</li>
+                    <li>بعد الدخول يمكنك اختيار بوت التعبئة من محادثاتك أو البحث عنه، وتقتصر الأوامر والردود على البوت المختار بعد التحقق من معرفه الرقمي.</li>
                     <li>يمكنك إلغاء جلسة هذا التطبيق في أي وقت من تطبيق Telegram عبر: الإعدادات ← الأجهزة / الجلسات النشطة (Devices / Active Sessions).</li>
                   </ul>
                 </div>
@@ -359,6 +368,16 @@ export function LoginPage() {
                                     type="button"
                                     disabled={isConfirmingBotTrust || isLoggingOutMismatch}
                                     onClick={() => {
+                                      void clearSelectedBot();
+                                    }}
+                                    className="min-h-[40px] px-4 py-2 rounded-lg border border-emerald-600 text-emerald-800 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    اختيار بوت آخر من القائمة
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isConfirmingBotTrust || isLoggingOutMismatch}
+                                    onClick={() => {
                                       setIsLoggingOutMismatch(true);
                                       void performLogout().finally(() =>
                                         setIsLoggingOutMismatch(false),
@@ -374,7 +393,17 @@ export function LoginPage() {
 
                           {(authState.botMismatch.peerType !== 'user' ||
                             authState.botMismatch.isBot === false) && (
-                            <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/50">
+                            <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/50 flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isLoggingOutMismatch}
+                                onClick={() => {
+                                  void clearSelectedBot();
+                                }}
+                                className="min-h-[40px] px-4 py-2 rounded-lg border border-emerald-600 text-emerald-800 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50 cursor-pointer"
+                              >
+                                اختيار بوت آخر من القائمة
+                              </button>
                               <button
                                 type="button"
                                 disabled={isLoggingOutMismatch}
@@ -435,6 +464,13 @@ export function LoginPage() {
                               ? 'جارٍ توليد رمز QR التجريبي...'
                               : 'جارٍ الاتصال بـ Telegram وتوليد رمز QR...'}
                           </span>
+                          <button
+                            type="button"
+                            onClick={() => transport.cancelQrLogin()}
+                            className="mt-1 min-h-[40px] px-4 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            إلغاء
+                          </button>
                         </div>
                       ) : authState.kind === 'qr_ready' ? (
                         <div className="space-y-4">

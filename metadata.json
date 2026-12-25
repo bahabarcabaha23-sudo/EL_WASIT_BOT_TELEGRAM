@@ -1,6 +1,6 @@
 {
   "name": "وسيط التعبئة",
-  "description": "واجهة ويب لتعبئة رصيد الهاتف وبطاقات الإنترنت عبر حساب Telegram الشخصي للمستخدم مع بوت @MinoAmin_bot",
+  "description": "واجهة ويب مستقلة لتسجيل الدخول بحساب Telegram الشخصي واختيار بوت التعبئة والتحقق من هويته الرقمية",
   "requestFramePermissions": [],
   "majorCapabilities": []
 }

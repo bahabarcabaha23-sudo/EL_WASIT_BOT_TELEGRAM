@@ -1,6 +1,38 @@
-import type { BotChatMessage, FinancialOperation } from '../domain/types';
+import type { BotChatMessage } from '../domain/types';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
+
+export interface SelectedBotProfile {
+  readonly id: number;
+  readonly displayName: string;
+  readonly username?: string;
+  readonly isTelegramVerified?: boolean;
+  readonly isIdentityVerified: boolean;
+  readonly verifiedAt: number;
+  readonly pinnedExpectedId?: number;
+  readonly source: 'dialog' | 'search' | 'manual' | 'configured';
+}
+
+export interface StoredPendingFinancialOp {
+  readonly id: string;
+  readonly accountId: string;
+  readonly botId: number;
+  readonly commandText: string;
+  readonly normalizedKey: string;
+  readonly phone?: string;
+  readonly amount?: number;
+  readonly createdAt: number;
+  readonly status: 'awaiting_result' | 'uncertain';
+  readonly outgoingMessageId?: number;
+}
+
+export interface StoredRecentFinancialCommand {
+  readonly key: string;
+  readonly commandText: string;
+  readonly sentAt: number;
+  readonly accountId: string;
+  readonly botId: number;
+}
 
 export interface TelegramAccountProfile {
   readonly id: string;
@@ -13,6 +45,7 @@ export interface TelegramAccountProfile {
   readonly apiHash?: string;
   readonly botUsername?: string;
   readonly expectedBotId?: number;
+  readonly selectedBot?: SelectedBotProfile;
   readonly createdAt: number;
   readonly lastUsedAt: number;
 }
@@ -27,6 +60,8 @@ export interface AppPreferences {
   readonly defaultApiHash?: string;
   readonly defaultBotUsername?: string;
   readonly defaultExpectedBotId?: number;
+  readonly pendingFinancialOps?: readonly StoredPendingFinancialOp[];
+  readonly recentFinancialCommands?: readonly StoredRecentFinancialCommand[];
 }
 
 export const DEFAULT_PREFERENCES: AppPreferences = {
@@ -35,12 +70,10 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
 };
 
 export interface OperationStore {
-  loadOperations(): Promise<readonly FinancialOperation[]>;
-  saveOperation(operation: FinancialOperation): Promise<void>;
-  clearOperations(): Promise<void>;
   loadChatMessages?(accountId?: string): Promise<readonly BotChatMessage[]>;
   saveChatMessage?(accountId: string, message: BotChatMessage): Promise<void>;
   clearChatMessages?(accountId?: string): Promise<void>;
+  clearChatMessagesByPrefix?(prefix: string): Promise<void>;
   loadPreferences(): Promise<AppPreferences>;
   savePreferences(preferences: AppPreferences): Promise<void>;
   clearAll(): Promise<void>;
@@ -48,7 +81,6 @@ export interface OperationStore {
 
 const DB_NAME = 'minoamin_web_local_state';
 const DB_VERSION = 2;
-const OPERATIONS_STORE = 'operations';
 const PREFERENCES_STORE = 'preferences';
 const CHAT_MESSAGES_STORE = 'chat_messages';
 const PREFERENCES_KEY = 'user_preferences';
@@ -64,21 +96,8 @@ function makeChatStorageKey(accountId: string, messageKey: string): string {
 }
 
 export class InMemoryOperationStore implements OperationStore {
-  private readonly operations = new Map<string, FinancialOperation>();
   private readonly chatMessages = new Map<string, StoredChatMessageRecord>();
   private preferences: AppPreferences = DEFAULT_PREFERENCES;
-
-  async loadOperations(): Promise<readonly FinancialOperation[]> {
-    return Array.from(this.operations.values()).sort((a, b) => b.createdAt - a.createdAt);
-  }
-
-  async saveOperation(operation: FinancialOperation): Promise<void> {
-    this.operations.set(operation.id, operation);
-  }
-
-  async clearOperations(): Promise<void> {
-    this.operations.clear();
-  }
 
   async loadChatMessages(accountId = 'default'): Promise<readonly BotChatMessage[]> {
     const items: BotChatMessage[] = [];
@@ -107,6 +126,14 @@ export class InMemoryOperationStore implements OperationStore {
     }
   }
 
+  async clearChatMessagesByPrefix(prefix: string): Promise<void> {
+    for (const [k, rec] of this.chatMessages.entries()) {
+      if (rec.accountId === prefix || rec.accountId.startsWith(prefix)) {
+        this.chatMessages.delete(k);
+      }
+    }
+  }
+
   async loadPreferences(): Promise<AppPreferences> {
     return this.preferences;
   }
@@ -116,7 +143,6 @@ export class InMemoryOperationStore implements OperationStore {
   }
 
   async clearAll(): Promise<void> {
-    this.operations.clear();
     this.chatMessages.clear();
     this.preferences = DEFAULT_PREFERENCES;
   }
@@ -149,9 +175,6 @@ export class IndexedDbOperationStore implements OperationStore {
 
       request.onupgradeneeded = () => {
         const db = request.result;
-        if (!db.objectStoreNames.contains(OPERATIONS_STORE)) {
-          db.createObjectStore(OPERATIONS_STORE, { keyPath: 'id' });
-        }
         if (!db.objectStoreNames.contains(PREFERENCES_STORE)) {
           db.createObjectStore(PREFERENCES_STORE);
         }
@@ -180,40 +203,6 @@ export class IndexedDbOperationStore implements OperationStore {
     });
 
     return this.dbPromise;
-  }
-
-  async loadOperations(): Promise<readonly FinancialOperation[]> {
-    const db = await this.openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(OPERATIONS_STORE, 'readonly');
-      const store = tx.objectStore(OPERATIONS_STORE);
-      const request = store.getAll();
-      request.onsuccess = () => {
-        const rows = (request.result as FinancialOperation[]) ?? [];
-        resolve(rows.sort((a, b) => b.createdAt - a.createdAt));
-      };
-      request.onerror = () => reject(request.error ?? new Error('Failed to read operations'));
-    });
-  }
-
-  async saveOperation(operation: FinancialOperation): Promise<void> {
-    const db = await this.openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(OPERATIONS_STORE, 'readwrite');
-      tx.objectStore(OPERATIONS_STORE).put(operation);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save operation'));
-    });
-  }
-
-  async clearOperations(): Promise<void> {
-    const db = await this.openDatabase();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(OPERATIONS_STORE, 'readwrite');
-      tx.objectStore(OPERATIONS_STORE).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear operations'));
-    });
   }
 
   async loadChatMessages(accountId = 'default'): Promise<readonly BotChatMessage[]> {
@@ -273,6 +262,26 @@ export class IndexedDbOperationStore implements OperationStore {
     });
   }
 
+  async clearChatMessagesByPrefix(prefix: string): Promise<void> {
+    const db = await this.openDatabase();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(CHAT_MESSAGES_STORE, 'readwrite');
+      const store = tx.objectStore(CHAT_MESSAGES_STORE);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const val = cursor.value as StoredChatMessageRecord | undefined;
+        if (val && (val.accountId === prefix || val.accountId.startsWith(prefix))) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear prefixed chat messages'));
+    });
+  }
+
   async loadPreferences(): Promise<AppPreferences> {
     const db = await this.openDatabase();
     return new Promise((resolve, reject) => {
@@ -296,7 +305,6 @@ export class IndexedDbOperationStore implements OperationStore {
   }
 
   async clearAll(): Promise<void> {
-    await this.clearOperations();
     await this.clearChatMessages();
     await this.savePreferences(DEFAULT_PREFERENCES);
   }

@@ -1,10 +1,4 @@
-export type AppRoute =
-  | 'dashboard'
-  | 'recharge'
-  | 'internet_cards'
-  | 'bot_mirror'
-  | 'history'
-  | 'settings';
+export type AppRoute = 'dashboard' | 'bot_selection' | 'bot_mirror' | 'settings';
 
 export interface RouteMeta {
   readonly id: AppRoute;
@@ -14,9 +8,7 @@ export interface RouteMeta {
 
 export const APP_ROUTES: readonly RouteMeta[] = [
   { id: 'dashboard', labelAr: 'الرئيسية' },
-  { id: 'recharge', labelAr: 'تعبئة الرصيد', mobileLabelAr: 'التعبئة' },
-  { id: 'internet_cards', labelAr: 'البطاقات' },
-  { id: 'bot_mirror', labelAr: 'محادثة البوت', mobileLabelAr: 'البوت' },
-  { id: 'history', labelAr: 'السجل' },
+  { id: 'bot_selection', labelAr: 'اختيار البوت', mobileLabelAr: 'البوتات' },
+  { id: 'bot_mirror', labelAr: 'محادثة البوت', mobileLabelAr: 'المحادثة' },
   { id: 'settings', labelAr: 'الإعدادات' },
 ];

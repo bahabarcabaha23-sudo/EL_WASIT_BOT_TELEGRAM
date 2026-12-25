@@ -287,7 +287,6 @@ export function parseMinoAminReply(
     return {
       ...common,
       outcome: 'prompt_duplicate_3min',
-      inlinePromptKind: 'duplicate_3min',
       summaryAr: 'يطلب البوت تأكيداً صريحاً لأن هذا الرقم شُحن خلال آخر 3 دقائق.',
     };
   }
@@ -301,7 +300,6 @@ export function parseMinoAminReply(
     return {
       ...common,
       outcome: 'prompt_ooredoo_debt',
-      inlinePromptKind: 'ooredoo_debt',
       summaryAr: 'يطلب البوت تحديد خيار دين Ooredoo (تجاهل أو تسديد الدين) أو إلغاء العملية.',
     };
   }
@@ -310,7 +308,6 @@ export function parseMinoAminReply(
     return {
       ...common,
       outcome: 'prompt_confirm_order',
-      inlinePromptKind: 'confirm_order',
       summaryAr: 'بانتظار تأكيد الطلب عبر أزرار البوت...',
     };
   }
@@ -319,7 +316,6 @@ export function parseMinoAminReply(
     return {
       ...common,
       outcome: 'prompt_card_type',
-      inlinePromptKind: 'card_step',
       summaryAr: 'يعرض البوت قائمة أنواع بطاقات الإنترنت...',
     };
   }
@@ -331,7 +327,6 @@ export function parseMinoAminReply(
     return {
       ...common,
       outcome: 'prompt_card_amount',
-      inlinePromptKind: 'card_step',
       summaryAr: 'يعرض البوت فئات المبالغ المتاحة لبطاقة الإنترنت...',
     };
   }

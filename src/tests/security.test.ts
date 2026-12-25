@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { InMemoryLockProvider } from '../domain/deduplication';
-import { OperationManager } from '../domain/operationManager';
+import { BotChatManager } from '../domain/botChatManager';
 import { MinoAminProtocolAdapter } from '../protocol/minoAminAdapter';
 import { InMemoryOperationStore } from '../storage/indexedDb';
 import { SafeLogger, sanitizeLogMeta } from '../storage/logger';
@@ -42,9 +41,10 @@ describe('security: isolation, redaction, BOT_ID verification, and logout', () =
     consoleLogSpy.mockRestore();
   });
 
-  it('does not expose API hash raw value from loadRuntimeConfig and defaults BOT_ID to 7549376493', () => {
+  it('does not expose API hash raw value from loadRuntimeConfig and keeps bot defaults null when unset', () => {
     const defaults = loadRuntimeConfig({});
-    expect(defaults.expectedBotId).toBe(7549376493);
+    expect(defaults.botUsername).toBeNull();
+    expect(defaults.expectedBotId).toBeNull();
 
     const config = loadRuntimeConfig({
       VITE_TELEGRAM_API_ID: '123456',
@@ -65,62 +65,46 @@ describe('security: isolation, redaction, BOT_ID verification, and logout', () =
     });
     const store = new InMemoryOperationStore();
     const logger = new SafeLogger();
-    const manager = new OperationManager({
+    const chatManager = new BotChatManager({
       transport,
       protocol: new MinoAminProtocolAdapter(),
       store,
-      lockProvider: new InMemoryLockProvider(),
       logger,
+      accountId: 'sec-test',
     });
+    await chatManager.initialize();
 
     expect(transport.verifyBotIdentity(7549376493)).toBe(true);
     expect(transport.verifyBotIdentity(111111)).toBe(false);
 
-    const draft = await manager.createDraft({
-      serviceType: 'recharge',
-      operator: 'ooredoo',
-      phoneNumber: '0550123456',
-      amount: 200,
-    });
-    if (!draft.ok) throw new Error('draft failed');
-    await manager.proceedToConfirm(draft.operation.id);
-    const sendRes = await manager.confirmAndSend(draft.operation.id);
-    if (!sendRes.ok) throw new Error('send failed');
-
-    // Spoofed message from another bot/chat
     transport.injectBotMessage({
       senderId: 111111,
       chatId: 111111,
       isBotVerified: false,
-      text: 'اكتمل الأمر #9999 بنجاح',
-      replyToMessageId: sendRes.operation.outgoingMessageId,
+      text: 'رصيدك الحالي: 999999 دج',
     });
 
     await wait(25);
-    expect(manager.getOperationById(draft.operation.id)?.status).toBe('awaiting');
+    expect(chatManager.getMessages()).toHaveLength(0);
     expect((await transport.fetchRecentBotMessages()).length).toBe(0);
 
+    chatManager.dispose();
     transport.dispose();
-    manager.dispose();
   });
 
   it('clears local store on logout and surfaces manual revocation warning if remote revoke fails', async () => {
     const transport = new FakeTransport({ defaultScenario: 'success' });
     const store = new InMemoryOperationStore();
-    await store.saveOperation({
-      id: 'op-local',
-      clientRequestId: 'op-local',
-      serviceType: 'recharge',
-      operator: 'ooredoo',
-      phoneNumber: '0550123456',
-      amount: 100,
-      status: 'success',
-      createdAt: 1,
-      updatedAt: 2,
-      botReplyMessageIds: [],
-      rawBotReplies: [],
-      statusSummaryAr: 'تمت',
-      duplicateWarningAcknowledged: false,
+    await store.saveChatMessage('default', {
+      key: 'msg:10',
+      messageId: 10,
+      chatId: 7549376493,
+      senderId: 7549376493,
+      direction: 'incoming',
+      text: 'أهلاً بك',
+      timestamp: 1000,
+      isEdited: false,
+      source: 'live_update',
     });
 
     transport.setRemoteLogoutFailure(true);
@@ -131,7 +115,7 @@ describe('security: isolation, redaction, BOT_ID verification, and logout', () =
     expect(failedRemote.localCleared).toBe(true);
     expect(failedRemote.remoteRevoked).toBe(false);
     expect(failedRemote.requiresManualRevoke).toBe(true);
-    expect((await store.loadOperations()).length).toBe(0);
+    expect((await store.loadChatMessages('default')).length).toBe(0);
 
     transport.setRemoteLogoutFailure(false);
     const fullSuccess = await transport.logout();

@@ -25,7 +25,7 @@ export default defineConfig(() => {
           name: 'وسيط التعبئة',
           short_name: 'وسيط التعبئة',
           description:
-            'واجهة ويب مستقلة لتعبئة رصيد الهاتف وبطاقات الإنترنت عبر حساب Telegram الشخصي مع @MinoAmin_bot',
+            'واجهة ويب مستقلة لتسجيل الدخول بحساب Telegram الشخصي واختيار بوت التعبئة والتحقق من هويته الرقمية',
           theme_color: '#047857',
           background_color: '#f8fafc',
           display: 'standalone',

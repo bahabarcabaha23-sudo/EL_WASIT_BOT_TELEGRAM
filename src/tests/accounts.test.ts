@@ -7,7 +7,6 @@ import {
   resolveEffectiveAccountRuntime,
 } from '../utils/accounts';
 import {
-  DEFAULT_MINOAMIN_BOT_ID,
   MTPROTO_SESSION_DB_NAME,
   loadRuntimeConfig,
 } from '../utils/config';
@@ -96,6 +95,8 @@ describe('Telegram multi-account normalization and config resolution', () => {
     });
     expect(fallbackRuntime.credentials).toBeNull();
     expect(fallbackRuntime.credentialsSource).toBe('none');
-    expect(fallbackRuntime.expectedBotId).toBe(DEFAULT_MINOAMIN_BOT_ID);
+    expect(fallbackRuntime.botUsername).toBeNull();
+    expect(fallbackRuntime.expectedBotId).toBeNull();
+    expect(fallbackRuntime.selectedBot).toBeNull();
   });
 });

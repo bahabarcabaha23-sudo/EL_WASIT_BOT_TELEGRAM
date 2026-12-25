@@ -1,9 +1,8 @@
-export const DEFAULT_MINOAMIN_BOT_ID = 7549376493;
 export const MTPROTO_SESSION_DB_NAME = 'minoamin_mtproto_session';
 
 export interface AppRuntimeConfig {
-  readonly botUsername: string;
-  readonly expectedBotId: number;
+  readonly botUsername: string | null;
+  readonly expectedBotId: number | null;
   readonly telegramApiId: number | null;
   readonly hasApiHash: boolean;
   readonly isMtprotoConfigured: boolean;
@@ -14,25 +13,31 @@ export interface TelegramClientCredentials {
   readonly apiHash: string;
 }
 
+function cleanBotUsername(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^@+/, '');
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export function loadRuntimeConfig(
   env: Record<string, string | undefined> = (import.meta.env ?? {}) as Record<string, string | undefined>,
 ): AppRuntimeConfig {
   const rawApiId = env['VITE_TELEGRAM_API_ID']?.trim() ?? '';
   const rawApiHash = env['VITE_TELEGRAM_API_HASH']?.trim() ?? '';
   const rawBotId = env['VITE_TELEGRAM_BOT_ID']?.trim() ?? '';
+  const rawBotUsername = cleanBotUsername(env['VITE_TELEGRAM_BOT_USERNAME']);
 
   const parsedApiId = /^\d+$/.test(rawApiId) ? Number(rawApiId) : null;
   const parsedBotId = /^\d+$/.test(rawBotId) ? Number(rawBotId) : null;
   const validApiId =
     parsedApiId && Number.isSafeInteger(parsedApiId) && parsedApiId > 0 ? parsedApiId : null;
+  const validBotId =
+    parsedBotId && Number.isSafeInteger(parsedBotId) && parsedBotId > 0 ? parsedBotId : null;
   const hasApiHash = rawApiHash.length > 0;
 
   return {
-    botUsername: 'MinoAmin_bot',
-    expectedBotId:
-      parsedBotId && Number.isSafeInteger(parsedBotId) && parsedBotId > 0
-        ? parsedBotId
-        : DEFAULT_MINOAMIN_BOT_ID,
+    botUsername: rawBotUsername,
+    expectedBotId: validBotId,
     telegramApiId: validApiId,
     hasApiHash,
     isMtprotoConfigured: validApiId !== null && hasApiHash,

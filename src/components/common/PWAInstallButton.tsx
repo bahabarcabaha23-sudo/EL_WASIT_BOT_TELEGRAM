@@ -4,9 +4,13 @@ import { usePWAInstall } from '../../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
   readonly className?: string;
+  readonly collapsed?: boolean;
 }
 
-export function PWAInstallButton({ className = '' }: PWAInstallButtonProps) {
+export function PWAInstallButton({
+  className = '',
+  collapsed = false,
+}: PWAInstallButtonProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
@@ -19,10 +23,14 @@ export function PWAInstallButton({ className = '' }: PWAInstallButtonProps) {
       <button
         type="button"
         onClick={() => void install()}
-        className={`min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${className}`}
+        aria-label="تثبيت التطبيق"
+        title={collapsed ? 'تثبيت التطبيق' : undefined}
+        className={`min-h-[44px] ${
+          collapsed ? 'w-11 px-0 mx-auto' : 'px-3.5'
+        } py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${className}`}
       >
         <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-        <span>تثبيت التطبيق</span>
+        {!collapsed && <span>تثبيت التطبيق</span>}
       </button>
     );
   }
@@ -33,10 +41,14 @@ export function PWAInstallButton({ className = '' }: PWAInstallButtonProps) {
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className={`min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${className}`}
+          aria-label="تثبيت على iOS"
+          title={collapsed ? 'تثبيت على iOS' : undefined}
+          className={`min-h-[44px] ${
+            collapsed ? 'w-11 px-0 mx-auto' : 'px-3.5'
+          } py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${className}`}
         >
           <Smartphone className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>تثبيت على iOS</span>
+          {!collapsed && <span>تثبيت على iOS</span>}
         </button>
 
         {showIOSGuide && (

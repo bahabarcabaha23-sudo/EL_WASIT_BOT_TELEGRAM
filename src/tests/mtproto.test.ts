@@ -20,10 +20,11 @@ import {
   mapMtcuteErrorToArabic,
 } from '../utils/authErrors';
 import {
-  DEFAULT_MINOAMIN_BOT_ID,
   loadRuntimeConfig,
   readTelegramClientCredentials,
 } from '../utils/config';
+
+const DEFAULT_MINOAMIN_BOT_ID = 7549376493;
 
 class MockMtcuteAdapter implements MtprotoClientAdapter {
   storedSelf: { readonly userId: number } | null = null;
@@ -382,6 +383,8 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     const transport = new MtprotoTransport({
       apiId: 12345,
       apiHash: 'hash',
+      expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+      botUsername: 'MinoAmin_bot',
       clientFactory: () => adapter,
     });
     await transport.initialize();
@@ -414,6 +417,8 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     const transport = new MtprotoTransport({
       apiId: 12345,
       apiHash: 'hash',
+      expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+      botUsername: 'MinoAmin_bot',
       clientFactory: () => adapter,
     });
     await transport.initialize();
@@ -485,6 +490,8 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     const transport = new MtprotoTransport({
       apiId: 12345,
       apiHash: 'hash',
+      expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+      botUsername: 'MinoAmin_bot',
       clientFactory: () => adapter,
     });
     await transport.initialize();
@@ -594,6 +601,8 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     const transport = new MtprotoTransport({
       apiId: 12345,
       apiHash: 'hash',
+      expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+      botUsername: 'MinoAmin_bot',
       clientFactory: () => adapter,
     });
     await transport.initialize();
@@ -624,6 +633,8 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     const transport = new MtprotoTransport({
       apiId: 12345,
       apiHash: 'hash',
+      expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+      botUsername: 'MinoAmin_bot',
       clientFactory: () => adapter,
     });
     await transport.initialize();
@@ -676,6 +687,8 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     const transport = new MtprotoTransport({
       apiId: 12345,
       apiHash: 'hash',
+      expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+      botUsername: 'MinoAmin_bot',
       clientFactory: () => adapter,
     });
     transport.subscribeMessages((ev) => received.push(ev));
@@ -756,6 +769,8 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
     const transport = new MtprotoTransport({
       apiId: 12345,
       apiHash: 'hash',
+      expectedBotId: DEFAULT_MINOAMIN_BOT_ID,
+      botUsername: 'MinoAmin_bot',
       clientFactory: () => adapter,
     });
     await transport.initialize();
@@ -777,5 +792,119 @@ describe('Phase 4: @mtcute/web MTProto transport, config, QR, and error mapping'
   it('generates a scannable QR code PNG data URL for tg://login URIs', async () => {
     const url = await generateQrDataUrl('tg://login?token=TEST_TOKEN_123');
     expect(url.startsWith('data:image/png;base64,')).toBe(true);
+  });
+
+  it('times out cleanly and resets the client when QR connection stalls, then recovers on retry', async () => {
+    let factoryCalls = 0;
+    const hungAdapter = new MockMtcuteAdapter();
+    hungAdapter.connect = () => new Promise<void>(() => undefined);
+
+    const healthyAdapter = new MockMtcuteAdapter();
+    healthyAdapter.signInQr = async (params) => {
+      params.onUrlUpdated('tg://login?token=RECOVERED_QR', new Date(Date.now() + 30_000));
+      return new Promise(() => undefined);
+    };
+
+    const transport = new MtprotoTransport({
+      apiId: 12345,
+      apiHash: 'hash',
+      qrInitialTimeoutMs: 40,
+      clientFactory: () => {
+        factoryCalls += 1;
+        return factoryCalls === 1 ? hungAdapter : healthyAdapter;
+      },
+    });
+    transport.acceptConsent();
+
+    await transport.startQrLogin();
+    const firstState = transport.getAuthState();
+    expect(firstState.kind).toBe('error');
+    if (firstState.kind === 'error') {
+      expect(firstState.code).toBe('QR_TIMEOUT');
+    }
+    expect(hungAdapter.destroyed).toBe(true);
+
+    // Retry uses a fresh client instance and displays the QR
+    const retryPromise = transport.startQrLogin();
+    await new Promise((r) => setTimeout(r, 25));
+    const retryState = transport.getAuthState();
+    expect(retryState.kind).toBe('qr_ready');
+    if (retryState.kind === 'qr_ready') {
+      expect(retryState.qrUrl).toBe('tg://login?token=RECOVERED_QR');
+    }
+    expect(factoryCalls).toBe(2);
+
+    transport.cancelQrLogin();
+    await retryPromise;
+    transport.dispose();
+  });
+
+  it('does not invoke signInQr when cancelled while connect() is still pending', async () => {
+    const adapter = new MockMtcuteAdapter();
+    let resolveConnect!: () => void;
+    let signInQrCalled = false;
+    adapter.connect = () =>
+      new Promise<void>((res) => {
+        resolveConnect = res;
+      });
+    adapter.signInQr = async () => {
+      signInQrCalled = true;
+      return adapter.meUser;
+    };
+
+    const transport = new MtprotoTransport({
+      apiId: 12345,
+      apiHash: 'hash',
+      clientFactory: () => adapter,
+    });
+    transport.acceptConsent();
+
+    const qrPromise = transport.startQrLogin();
+    transport.cancelQrLogin();
+    resolveConnect();
+    await qrPromise;
+
+    expect(signInQrCalled).toBe(false);
+    expect(transport.getAuthState().kind).toBe('unauthenticated');
+    transport.dispose();
+  });
+
+  it('aborts with QR_CLOCK_SKEW if Telegram QR URL loops rapidly due to skewed device clock', async () => {
+    const adapter = new MockMtcuteAdapter();
+    adapter.signInQr = async (params) => {
+      for (let i = 0; i < 6; i++) {
+        params.onUrlUpdated(`tg://login?token=LOOP_${i}`, new Date(Date.now() - 10_000));
+      }
+      return new Promise((_, reject) => {
+        params.abortSignal?.addEventListener('abort', () => {
+          reject(params.abortSignal?.reason ?? new Error('aborted'));
+        });
+      });
+    };
+
+    const transport = new MtprotoTransport({
+      apiId: 12345,
+      apiHash: 'hash',
+      clientFactory: () => adapter,
+    });
+    transport.acceptConsent();
+
+    await transport.startQrLogin();
+    const state = transport.getAuthState();
+    expect(state.kind).toBe('error');
+    if (state.kind === 'error') {
+      expect(state.code).toBe('QR_CLOCK_SKEW');
+    }
+    transport.dispose();
+  });
+
+  it('maps API_HASH_INVALID and IndexedDB/WASM errors to clear Arabic messages', () => {
+    const hashErr = mapMtcuteErrorToArabic({ text: 'API_HASH_INVALID' });
+    expect(hashErr.code).toBe('API_HASH_INVALID');
+    expect(hashErr.messageAr).toContain('API Hash');
+
+    const storageErr = mapMtcuteErrorToArabic(new Error('IndexedDB SecurityError'));
+    expect(storageErr.code).toBe('LOCAL_STORAGE_ERROR');
+    expect(storageErr.messageAr).toContain('IndexedDB');
   });
 });

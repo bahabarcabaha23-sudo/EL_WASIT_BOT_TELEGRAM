@@ -11,16 +11,20 @@ import {
   mapMtcuteErrorToArabic,
 } from '../utils/authErrors';
 import {
-  DEFAULT_MINOAMIN_BOT_ID,
   MTPROTO_SESSION_DB_NAME,
 } from '../utils/config';
 import type {
   AuthState,
+  BotDialogCandidate,
   BotIdentityConfig,
   BotIdentityMismatchInfo,
   BotMessageEvent,
   BotOutgoingMessage,
+  BotSearchResult,
+  BotSelectionResult,
+  BotSelectionTarget,
   BotTransport,
+  BotVerificationState,
   ChatHistoryMessage,
   ConnectionStatus,
   InlineButton,
@@ -56,6 +60,8 @@ export interface MtprotoClientPeerLike {
   readonly type: 'user' | 'chat';
   readonly id: number;
   readonly isBot?: boolean;
+  readonly isVerified?: boolean;
+  readonly displayName?: string | null;
   readonly username?: string | null;
 }
 
@@ -96,6 +102,8 @@ export interface MtprotoClientAdapter {
   getStoredSelf(): Promise<{ readonly userId: number } | null>;
   getMe(): Promise<MtprotoClientUserLike>;
   getPeer(peer: string | number): Promise<MtprotoClientPeerLike>;
+  listDialogs?(limit: number): Promise<readonly MtprotoClientPeerLike[]>;
+  searchBots?(query: string, limit: number): Promise<readonly MtprotoClientPeerLike[]>;
   signInQr(params: MtprotoSignInQrParams): Promise<MtprotoClientUserLike>;
   sendCode(phone: string): Promise<{ readonly phoneCodeHash: string } | MtprotoClientUserLike>;
   signIn(params: {
@@ -162,14 +170,61 @@ export function createMtcuteWebAdapter(options: {
           type: 'user',
           id: resolved.id,
           isBot: resolved.isBot,
+          isVerified: resolved.isVerified,
+          displayName: resolved.displayName,
           username: resolved.username,
         };
       }
       return {
         type: 'chat',
         id: resolved.id,
+        displayName: resolved.displayName,
         username: resolved.username,
       };
+    },
+    listDialogs: async (limit) => {
+      const peers: MtprotoClientPeerLike[] = [];
+      for await (const dialog of client.iterDialogs({ limit })) {
+        const peer = dialog.peer;
+        if (peer.type === 'user') {
+          peers.push({
+            type: 'user',
+            id: peer.id,
+            isBot: peer.isBot,
+            isVerified: peer.isVerified,
+            displayName: peer.displayName,
+            username: peer.username,
+          });
+        }
+      }
+      return peers;
+    },
+    searchBots: async (query, limit) => {
+      const res = await client.call({
+        _: 'contacts.search',
+        q: query,
+        limit,
+      });
+      const peers: MtprotoClientPeerLike[] = [];
+      for (const user of res.users) {
+        if (user._ !== 'user' || !user.bot) continue;
+        const firstName = user.firstName ?? '';
+        const lastName = user.lastName ?? '';
+        const fullName = `${firstName} ${lastName}`.trim() || user.username || `Bot ${user.id}`;
+        const activeUsername =
+          user.username ??
+          user.usernames?.find((u) => u.active)?.username ??
+          null;
+        peers.push({
+          type: 'user',
+          id: user.id,
+          isBot: true,
+          isVerified: Boolean(user.verified),
+          displayName: fullName,
+          username: activeUsername,
+        });
+      }
+      return peers;
     },
     signInQr: async (params) => {
       const user = await client.signInQr({
@@ -487,9 +542,11 @@ function createDeferred<T>(): Deferred<T> {
 export interface MtprotoTransportOptions {
   readonly apiId: number;
   readonly apiHash: string;
-  readonly expectedBotId?: number;
-  readonly botUsername?: string;
+  readonly expectedBotId?: number | null;
+  readonly botUsername?: string | null;
+  readonly botDisplayName?: string | null;
   readonly storageDbName?: string;
+  readonly qrInitialTimeoutMs?: number;
   readonly clientFactory?: (opts: {
     readonly apiId: number;
     readonly apiHash: string;
@@ -503,6 +560,7 @@ export class MtprotoTransport implements BotTransport {
   private readonly apiId: number;
   private readonly apiHash: string;
   private readonly storageDbName: string;
+  private readonly qrInitialTimeoutMs: number;
   private botIdentity: BotIdentityConfig;
   private readonly clientFactory: (opts: {
     readonly apiId: number;
@@ -516,6 +574,7 @@ export class MtprotoTransport implements BotTransport {
   private authState: AuthState = { kind: 'awaiting_consent' };
   private currentUser: UserProfile | null = null;
   private botIdentityVerified = false;
+  private botVerificationState: BotVerificationState = 'none';
   private updatesReadiness: UpdatesReadiness = 'idle';
   private lastUpdatesErrorAr: string | undefined;
   private lastReceiveErrorAr: string | undefined;
@@ -542,9 +601,11 @@ export class MtprotoTransport implements BotTransport {
     this.apiId = options.apiId;
     this.apiHash = options.apiHash;
     this.storageDbName = options.storageDbName ?? MTPROTO_SESSION_DB_NAME;
+    this.qrInitialTimeoutMs = options.qrInitialTimeoutMs ?? 20_000;
     this.botIdentity = {
-      expectedBotId: options.expectedBotId ?? DEFAULT_MINOAMIN_BOT_ID,
-      botUsername: options.botUsername ?? 'MinoAmin_bot',
+      expectedBotId: options.expectedBotId ?? null,
+      botUsername: options.botUsername ? options.botUsername.trim().replace(/^@+/, '') || null : null,
+      displayName: options.botDisplayName ?? null,
     };
     this.clientFactory = options.clientFactory ?? createMtcuteWebAdapter;
   }
@@ -593,6 +654,7 @@ export class MtprotoTransport implements BotTransport {
       updatesReadiness: this.updatesReadiness,
       isUpdatesActive: this.isUpdatesLoopCurrentlyActive(),
       isBotVerified: this.botIdentityVerified,
+      botVerificationState: this.botVerificationState,
       lastUpdatesErrorAr: this.lastUpdatesErrorAr,
       lastReceiveErrorAr: this.lastReceiveErrorAr,
       lastReconnectErrorAr: this.lastReconnectErrorAr,
@@ -620,26 +682,367 @@ export class MtprotoTransport implements BotTransport {
       expectedBotId: botId,
     };
     this.botIdentityVerified = false;
+    this.botVerificationState = 'none';
     this.emitHealth();
+  }
+
+  clearSelectedBot(): void {
+    this.botIdentity = {
+      expectedBotId: null,
+      botUsername: null,
+      displayName: null,
+    };
+    this.botIdentityVerified = false;
+    this.botVerificationState = 'none';
+    this.rawCallbacksByMsg.clear();
+    this.lastReceiveErrorAr = undefined;
+    if (this.connectionStatus !== 'session_expired') {
+      this.setConnectionStatus('disconnected');
+    }
+    if (this.currentUser && this.authState.kind === 'error' && this.authState.code === 'BOT_IDENTITY_MISMATCH') {
+      this.setAuthState({ kind: 'authenticated', user: this.currentUser });
+    }
+    this.emitHealth();
+  }
+
+  async listDialogBots(): Promise<BotSearchResult> {
+    if (this.disposed || !this.currentUser) {
+      return {
+        ok: false,
+        bots: [],
+        errorMessageAr: 'يجب تسجيل الدخول إلى حساب Telegram أولاً لعرض البوتات الموجودة في محادثاتك.',
+      };
+    }
+    const client = this.ensureClient();
+    if (!client.listDialogs) {
+      return {
+        ok: false,
+        bots: [],
+        unavailable: true,
+        errorMessageAr: 'جلب قائمة المحادثات غير متاح في هذه البيئة. يمكنك إدخال @username يدوياً.',
+      };
+    }
+    try {
+      const peers = await client.listDialogs(150);
+      const seen = new Set<number>();
+      const bots: BotDialogCandidate[] = [];
+      for (const peer of peers) {
+        if (peer.type !== 'user' || peer.isBot !== true) continue;
+        if (seen.has(peer.id)) continue;
+        seen.add(peer.id);
+        bots.push({
+          id: peer.id,
+          displayName: peer.displayName?.trim() || peer.username || `Bot ${peer.id}`,
+          username: peer.username ?? undefined,
+          isBot: true,
+          isTelegramVerified: peer.isVerified,
+          source: 'dialog',
+        });
+      }
+      return { ok: true, bots };
+    } catch (err) {
+      if (isTelegramSessionExpiredError(err)) {
+        this.handleSessionExpired();
+      }
+      const mapped = mapMtcuteErrorToArabic(err);
+      return {
+        ok: false,
+        bots: [],
+        errorMessageAr: `تعذر جلب قائمة البوتات من محادثاتك: ${mapped.messageAr}`,
+      };
+    }
+  }
+
+  async searchTelegramBots(query: string): Promise<BotSearchResult> {
+    if (this.disposed || !this.currentUser) {
+      return {
+        ok: false,
+        bots: [],
+        errorMessageAr: 'يجب تسجيل الدخول إلى حساب Telegram أولاً قبل البحث عن البوتات.',
+      };
+    }
+    const cleaned = query.trim().replace(/^@+/, '');
+    if (cleaned.length < 2) {
+      return {
+        ok: false,
+        bots: [],
+        errorMessageAr: 'أدخل حرفين على الأقل للبحث عن بوت في Telegram.',
+      };
+    }
+    const client = this.ensureClient();
+    if (!client.searchBots) {
+      return {
+        ok: false,
+        bots: [],
+        unavailable: true,
+        errorMessageAr:
+          'البحث العام في Telegram غير متاح في هذه البيئة. يمكنك إدخال @username يدوياً أو اختيار البوت من محادثاتك.',
+      };
+    }
+    try {
+      const peers = await client.searchBots(cleaned, 20);
+      const seen = new Set<number>();
+      const bots: BotDialogCandidate[] = [];
+      for (const peer of peers) {
+        if (peer.type !== 'user' || peer.isBot !== true) continue;
+        if (seen.has(peer.id)) continue;
+        seen.add(peer.id);
+        bots.push({
+          id: peer.id,
+          displayName: peer.displayName?.trim() || peer.username || `Bot ${peer.id}`,
+          username: peer.username ?? undefined,
+          isBot: true,
+          isTelegramVerified: peer.isVerified,
+          source: 'search',
+        });
+      }
+      return { ok: true, bots };
+    } catch (err) {
+      if (isTelegramSessionExpiredError(err)) {
+        this.handleSessionExpired();
+      }
+      const mapped = mapMtcuteErrorToArabic(err);
+      return {
+        ok: false,
+        bots: [],
+        unavailable: mapped.code === 'UNKNOWN_ERROR',
+        errorMessageAr:
+          mapped.code === 'FLOOD_WAIT'
+            ? mapped.messageAr
+            : 'تعذر إتمام البحث العام في Telegram حالياً. يمكنك إدخال اسم المستخدم @username يدوياً.',
+      };
+    }
+  }
+
+  async resolveBotByUsername(username: string): Promise<BotSelectionResult> {
+    if (this.disposed || !this.currentUser) {
+      return {
+        ok: false,
+        errorCode: 'NOT_AUTHENTICATED',
+        errorMessageAr: 'يجب تسجيل الدخول إلى حساب Telegram أولاً.',
+      };
+    }
+    const cleaned = username.trim().replace(/^@+/, '');
+    if (!/^[a-zA-Z0-9_]{3,64}$/.test(cleaned)) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_USERNAME',
+        errorMessageAr:
+          'اسم المستخدم غير صالح. استخدم حروفاً إنجليزية أو أرقاماً أو (_) مثل example_bot.',
+      };
+    }
+    const client = this.ensureClient();
+    try {
+      const peer = await client.getPeer(cleaned);
+      if (peer.type !== 'user' || peer.isBot !== true) {
+        return {
+          ok: false,
+          errorCode: 'NOT_A_BOT',
+          errorMessageAr: `الحساب @${cleaned} ليس بوت Telegram (النوع: ${peer.type}). لا يُسمح بإرسال الأوامر إلى حسابات شخصية أو مجموعات.`,
+        };
+      }
+      return {
+        ok: true,
+        bot: {
+          id: peer.id,
+          displayName: peer.displayName?.trim() || peer.username || `@${cleaned}`,
+          username: peer.username ?? cleaned,
+          isTelegramVerified: peer.isVerified,
+          source: 'manual',
+          verifiedAt: Date.now(),
+        },
+      };
+    } catch (err) {
+      if (isTelegramSessionExpiredError(err)) {
+        this.handleSessionExpired();
+      }
+      const mapped = mapMtcuteErrorToArabic(err);
+      const isNotFound =
+        err instanceof Error &&
+        /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|PEER_ID_INVALID|NOT_FOUND|not found/i.test(
+          err.message,
+        );
+      const rawText =
+        err && typeof err === 'object' && 'text' in err && typeof err.text === 'string'
+          ? err.text
+          : '';
+      if (isNotFound || /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|PEER_ID_INVALID/i.test(rawText)) {
+        return {
+          ok: false,
+          errorCode: 'BOT_NOT_FOUND',
+          errorMessageAr: `لم يُعثر على البوت @${cleaned} في Telegram. تأكد من كتابة الاسم أو افتح البوت في تطبيق Telegram واضغط Start أولاً.`,
+        };
+      }
+      return {
+        ok: false,
+        errorCode: 'NETWORK_ERROR',
+        errorMessageAr: `تعذر التحقق من @${cleaned} عبر Telegram: ${mapped.messageAr}`,
+      };
+    }
+  }
+
+  async selectBot(target: BotSelectionTarget): Promise<BotSelectionResult> {
+    if (this.disposed || !this.currentUser) {
+      return {
+        ok: false,
+        errorCode: 'NOT_AUTHENTICATED',
+        errorMessageAr: 'يجب تسجيل الدخول إلى حساب Telegram أولاً قبل اختيار البوت.',
+      };
+    }
+
+    const cleanedUsername = target.username?.trim().replace(/^@+/, '') || undefined;
+    const lookupKey =
+      target.id !== undefined && Number.isSafeInteger(target.id) && target.id > 0
+        ? target.id
+        : cleanedUsername;
+
+    if (!lookupKey) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_USERNAME',
+        errorMessageAr: 'يرجى تحديد معرف البوت الرقمي أو اسم المستخدم @username.',
+      };
+    }
+
+    const client = this.ensureClient();
+    try {
+      const peer = await client.getPeer(lookupKey);
+      if (peer.type !== 'user' || peer.isBot !== true) {
+        this.botIdentityVerified = false;
+        this.botVerificationState = 'mismatch';
+        this.emitHealth();
+        return {
+          ok: false,
+          errorCode: 'NOT_A_BOT',
+          errorMessageAr: `المحادثة المحددة (${peer.id}) ليست بوت Telegram (isBot = ${String(peer.isBot ?? false)}). لا يُسمح بإرسال الأوامر إليها.`,
+        };
+      }
+
+      if (
+        target.expectedBotId !== undefined &&
+        Number.isSafeInteger(target.expectedBotId) &&
+        target.expectedBotId > 0 &&
+        peer.id !== target.expectedBotId
+      ) {
+        this.botIdentityVerified = false;
+        this.botVerificationState = 'mismatch';
+        this.emitHealth();
+        const botLabel = peer.username ?? cleanedUsername ?? String(peer.id);
+        return {
+          ok: false,
+          errorCode: 'BOT_IDENTITY_MISMATCH',
+          errorMessageAr: `عدم تطابق الهوية الرقمية للبوت @${botLabel}: المعرف المتوقع (${target.expectedBotId}) يختلف عن المعرف الفعلي من Telegram (${peer.id}). تم رفض الاعتماد حمايةً لحسابك.`,
+          botMismatch: {
+            botUsername: botLabel,
+            expectedBotId: target.expectedBotId,
+            resolvedBotId: peer.id,
+            peerType: peer.type,
+            isBot: peer.isBot,
+            resolvedUsername: peer.username,
+          },
+        };
+      }
+
+      const resolvedUsername = peer.username ?? cleanedUsername;
+      const resolvedDisplayName =
+        peer.displayName?.trim() ||
+        target.displayName?.trim() ||
+        (resolvedUsername ? `@${resolvedUsername}` : `Bot ${peer.id}`);
+
+      this.rawCallbacksByMsg.clear();
+      this.botIdentity = {
+        expectedBotId: peer.id,
+        botUsername: resolvedUsername ?? null,
+        displayName: resolvedDisplayName,
+      };
+      this.botIdentityVerified = true;
+      this.botVerificationState = 'verified';
+      this.lastReceiveErrorAr = undefined;
+
+      const updatesOk = await this.ensureUpdatesLoopActive();
+      if (!updatesOk) {
+        if (this.connectionStatus !== 'session_expired') {
+          this.setConnectionStatus('error');
+        }
+        this.setAuthState({ kind: 'authenticated', user: this.currentUser });
+        this.emitHealth();
+        return {
+          ok: false,
+          errorCode: 'UPDATES_START_FAILED',
+          errorMessageAr:
+            this.lastUpdatesErrorAr ??
+            'تم التحقق من البوت لكن تعذر تشغيل استقبال التحديثات الفورية. يرجى إعادة المحاولة.',
+        };
+      }
+
+      this.setConnectionStatus('connected');
+      this.setAuthState({ kind: 'authenticated', user: this.currentUser });
+      this.emitHealth();
+
+      return {
+        ok: true,
+        bot: {
+          id: peer.id,
+          displayName: resolvedDisplayName,
+          username: resolvedUsername,
+          isTelegramVerified: peer.isVerified,
+          source: target.source ?? 'dialog',
+          verifiedAt: Date.now(),
+        },
+      };
+    } catch (err) {
+      if (isTelegramSessionExpiredError(err)) {
+        this.handleSessionExpired();
+      }
+      const rawText =
+        err && typeof err === 'object' && 'text' in err && typeof err.text === 'string'
+          ? err.text
+          : '';
+      const isNotFound =
+        /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|PEER_ID_INVALID/i.test(rawText) ||
+        (err instanceof Error &&
+          /USERNAME_NOT_OCCUPIED|USERNAME_INVALID|PEER_ID_INVALID|NOT_FOUND|not found/i.test(
+            err.message,
+          ));
+      this.botVerificationState = 'error';
+      this.emitHealth();
+      if (isNotFound) {
+        return {
+          ok: false,
+          errorCode: 'BOT_NOT_FOUND',
+          errorMessageAr:
+            'لم يُعثر على البوت في Telegram. تأكد من المعرف أو افتح البوت في تطبيق Telegram واضغط Start أولاً.',
+        };
+      }
+      const mapped = mapMtcuteErrorToArabic(err);
+      return {
+        ok: false,
+        errorCode: 'NETWORK_ERROR',
+        errorMessageAr: `تعذر التحقق من هوية البوت عبر Telegram: ${mapped.messageAr}`,
+      };
+    }
   }
 
   async trustResolvedBotId(botId: number): Promise<void> {
     if (this.disposed || !this.currentUser) return;
     if (!Number.isSafeInteger(botId) || botId <= 0) return;
 
+    const lookupTarget = this.botIdentity.botUsername ?? botId;
+    const label = this.botIdentity.botUsername ?? String(botId);
     const client = this.ensureClient();
     try {
-      const peer = await client.getPeer(this.botIdentity.botUsername);
-      if (peer.type !== 'user' || peer.isBot === false || peer.id !== botId) {
+      const peer = await client.getPeer(lookupTarget);
+      if (peer.type !== 'user' || peer.isBot !== true || peer.id !== botId) {
         this.botIdentityVerified = false;
+        this.botVerificationState = 'mismatch';
         this.setConnectionStatus('error');
         this.setAuthState({
           kind: 'error',
           code: 'BOT_IDENTITY_MISMATCH',
-          messageAr: `تعذر اعتماد المعرف (${botId}) لأن @${this.botIdentity.botUsername} عاد من Telegram بنوع (${peer.type}) ومعرف (${peer.id}).`,
+          messageAr: `تعذر اعتماد المعرف (${botId}) لأن @${label} عاد من Telegram بنوع (${peer.type}) ومعرف (${peer.id}).`,
           botMismatch: {
-            botUsername: this.botIdentity.botUsername,
-            expectedBotId: this.botIdentity.expectedBotId,
+            botUsername: label,
+            expectedBotId: this.botIdentity.expectedBotId ?? botId,
             resolvedBotId: peer.id,
             peerType: peer.type,
             isBot: peer.isBot,
@@ -650,11 +1053,14 @@ export class MtprotoTransport implements BotTransport {
         return;
       }
 
+      this.rawCallbacksByMsg.clear();
       this.botIdentity = {
-        ...this.botIdentity,
         expectedBotId: botId,
+        botUsername: peer.username ?? this.botIdentity.botUsername,
+        displayName: peer.displayName?.trim() || this.botIdentity.displayName || label,
       };
       this.botIdentityVerified = true;
+      this.botVerificationState = 'verified';
 
       const updatesOk = await this.ensureUpdatesLoopActive();
       if (!updatesOk) {
@@ -673,22 +1079,29 @@ export class MtprotoTransport implements BotTransport {
         this.handleSessionExpired();
         return;
       }
-      this.lastReceiveErrorAr = `تعذر التحقق من هوية البوت @${this.botIdentity.botUsername} عبر Telegram حالياً.`;
+      this.botVerificationState = 'error';
+      this.lastReceiveErrorAr = `تعذر التحقق من هوية البوت @${label} عبر Telegram حالياً.`;
       this.setConnectionStatus('error');
       this.setAuthState({
         kind: 'error',
         code: 'NETWORK_ERROR',
-        messageAr: `تعذر التحقق من هوية البوت @${this.botIdentity.botUsername} عبر Telegram حالياً. يرجى المحاولة لاحقاً.`,
+        messageAr: `تعذر التحقق من هوية البوت @${label} عبر Telegram حالياً. يرجى المحاولة لاحقاً.`,
       });
       this.emitHealth();
     }
   }
 
   verifyBotIdentity(resolvedBotId: number): boolean {
+    if (this.botIdentity.expectedBotId === null) {
+      return false;
+    }
     return resolvedBotId === this.botIdentity.expectedBotId;
   }
 
   isTrustedBotMessage(event: BotMessageEvent): boolean {
+    if (this.botIdentity.expectedBotId === null || !this.botIdentityVerified) {
+      return false;
+    }
     return (
       event.isBotVerified &&
       event.chatId === this.botIdentity.expectedBotId &&
@@ -799,54 +1212,157 @@ export class MtprotoTransport implements BotTransport {
     this.qrAbortController = controller;
     this.setAuthState({ kind: 'qr_loading' });
 
+    let receivedFirstQrUrl = false;
+    let timedOutWaitingForQr = false;
+    let rapidLoopDetected = false;
+    const recentUrlTimestamps: number[] = [];
+
+    const initialQrTimer = setTimeout(() => {
+      if (receivedFirstQrUrl || controller.signal.aborted || this.disposed) return;
+      timedOutWaitingForQr = true;
+      controller.abort(new Error('QR_TIMEOUT'));
+    }, this.qrInitialTimeoutMs);
+
+    const clearInitialTimer = () => {
+      clearTimeout(initialQrTimer);
+    };
+
+    const raceWithAbort = async <T>(promise: Promise<T>): Promise<T> => {
+      if (controller.signal.aborted) {
+        throw controller.signal.reason ?? new Error('QR login cancelled');
+      }
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => {
+          reject(controller.signal.reason ?? new Error('QR login cancelled'));
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+          (val) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          (err) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        );
+      });
+    };
+
     const client = this.ensureClient();
     try {
-      await client.connect();
-      const user = await client.signInQr({
-        abortSignal: controller.signal,
-        onUrlUpdated: (url, expires) => {
-          if (controller.signal.aborted || this.disposed) return;
-          this.setAuthState({
-            kind: 'qr_ready',
-            qrUrl: url,
-            expiresAt: expires.getTime(),
-          });
-        },
-        onQrScanned: () => {
-          if (controller.signal.aborted || this.disposed) return;
-          this.setAuthState({ kind: 'qr_scanned' });
-        },
-        password: async () => {
-          const hint = await client.getPasswordHint().catch(() => null);
-          const deferred = createDeferred<string>();
-          this.pendingQr2fa = deferred;
-          this.setAuthState({
-            kind: 'awaiting_2fa_password',
-            hint: hint ?? undefined,
-          });
-          return deferred.promise;
-        },
-        invalidPasswordCallback: () => {
-          if (controller.signal.aborted || this.disposed) return;
-          this.setAuthState({
-            kind: 'awaiting_2fa_password',
-            errorMessageAr:
-              'كلمة مرور التحقق بخطوتين (2FA) غير صحيحة. يرجى المحاولة مجدداً.',
-          });
-        },
-      });
+      await raceWithAbort(client.connect());
+      if (controller.signal.aborted || this.disposed) {
+        clearInitialTimer();
+        if (timedOutWaitingForQr) {
+          this.handleQrTimeout(controller);
+        }
+        return;
+      }
 
+      const user = await raceWithAbort(
+        client.signInQr({
+          abortSignal: controller.signal,
+          onUrlUpdated: (url, expires) => {
+            if (controller.signal.aborted || this.disposed) return;
+            const cleanedUrl = typeof url === 'string' ? url.trim() : '';
+            if (!cleanedUrl) {
+              return;
+            }
+            if (!receivedFirstQrUrl) {
+              receivedFirstQrUrl = true;
+              clearInitialTimer();
+            }
+            const now = Date.now();
+            recentUrlTimestamps.push(now);
+            while (recentUrlTimestamps.length > 0 && now - recentUrlTimestamps[0]! > 3_000) {
+              recentUrlTimestamps.shift();
+            }
+            if (recentUrlTimestamps.length > 4) {
+              rapidLoopDetected = true;
+              controller.abort(new Error('QR_CLOCK_SKEW'));
+              return;
+            }
+            const expiresMs = expires instanceof Date ? expires.getTime() : now + 30_000;
+            this.setAuthState({
+              kind: 'qr_ready',
+              qrUrl: cleanedUrl,
+              expiresAt: Number.isFinite(expiresMs) ? expiresMs : now + 30_000,
+            });
+          },
+          onQrScanned: () => {
+            if (controller.signal.aborted || this.disposed) return;
+            clearInitialTimer();
+            this.setAuthState({ kind: 'qr_scanned' });
+          },
+          password: async () => {
+            clearInitialTimer();
+            const hint = await client.getPasswordHint().catch(() => null);
+            const deferred = createDeferred<string>();
+            this.pendingQr2fa = deferred;
+            this.setAuthState({
+              kind: 'awaiting_2fa_password',
+              hint: hint ?? undefined,
+            });
+            return deferred.promise;
+          },
+          invalidPasswordCallback: () => {
+            if (controller.signal.aborted || this.disposed) return;
+            this.setAuthState({
+              kind: 'awaiting_2fa_password',
+              errorMessageAr:
+                'كلمة مرور التحقق بخطوتين (2FA) غير صحيحة. يرجى المحاولة مجدداً.',
+            });
+          },
+        }),
+      );
+
+      clearInitialTimer();
       if (!controller.signal.aborted && !this.disposed) {
         this.qrAbortController = null;
         this.pendingQr2fa = null;
         await this.completeAuthentication(user);
       }
     } catch (err) {
-      if (controller.signal.aborted || this.disposed) {
+      clearInitialTimer();
+      if (this.disposed) return;
+
+      if (timedOutWaitingForQr) {
+        this.handleQrTimeout(controller);
         return;
       }
-      this.qrAbortController = null;
+
+      if (rapidLoopDetected) {
+        if (this.qrAbortController === controller) {
+          this.qrAbortController = null;
+        }
+        this.pendingQr2fa = null;
+        const mapped = mapMtcuteErrorToArabic('QR_CLOCK_SKEW');
+        this.setAuthState({
+          kind: 'error',
+          code: mapped.code,
+          messageAr: mapped.messageAr,
+        });
+        return;
+      }
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      if (this.qrAbortController === controller) {
+        this.qrAbortController = null;
+      }
       this.pendingQr2fa = null;
+
+      const rawMessage = err instanceof Error ? err.message : '';
+      const shouldResetClient =
+        !receivedFirstQrUrl ||
+        /destroyed|connection closed|not connected|websocket/i.test(rawMessage);
+      if (shouldResetClient) {
+        this.resetClientInstance();
+      }
+
       const mapped = mapMtcuteErrorToArabic(err);
       this.setAuthState({
         kind: 'error',
@@ -1027,12 +1543,14 @@ export class MtprotoTransport implements BotTransport {
     }
 
     const verified = await this.ensureBotVerified();
-    if (!verified.ok) {
+    if (!verified.ok || this.botIdentity.expectedBotId === null) {
       return {
         sent: false,
         uncertain: false,
-        errorCode: verified.errorCode,
-        errorMessageAr: verified.errorMessageAr,
+        errorCode: verified.ok ? 'BOT_NOT_SELECTED' : verified.errorCode,
+        errorMessageAr: verified.ok
+          ? 'يرجى اختيار بوت التعبئة والتحقق من هويته أولاً قبل إرسال أي أمر.'
+          : verified.errorMessageAr,
       };
     }
 
@@ -1083,12 +1601,14 @@ export class MtprotoTransport implements BotTransport {
     }
 
     const verified = await this.ensureBotVerified();
-    if (!verified.ok) {
+    if (!verified.ok || this.botIdentity.expectedBotId === null) {
       return {
         sent: false,
         uncertain: false,
-        errorCode: verified.errorCode,
-        errorMessageAr: verified.errorMessageAr,
+        errorCode: verified.ok ? 'BOT_NOT_SELECTED' : verified.errorCode,
+        errorMessageAr: verified.ok
+          ? 'يرجى اختيار بوت التعبئة والتحقق من هويته أولاً قبل تنفيذ أي زر.'
+          : verified.errorMessageAr,
       };
     }
 
@@ -1161,9 +1681,18 @@ export class MtprotoTransport implements BotTransport {
       utf8Encoder.encode(button.callbackData);
 
     const client = this.ensureClient();
+    const botId = this.botIdentity.expectedBotId;
+    if (botId === null) {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'BOT_NOT_SELECTED',
+        errorMessageAr: 'لم يُحدد بوت بعد.',
+      };
+    }
     try {
       const answer = await client.getCallbackAnswer(
-        this.botIdentity.expectedBotId,
+        botId,
         messageId,
         rawBytes,
       );
@@ -1209,17 +1738,18 @@ export class MtprotoTransport implements BotTransport {
     }
 
     const verified = await this.ensureBotVerified();
-    if (!verified.ok) {
+    if (!verified.ok || this.botIdentity.expectedBotId === null) {
       return [];
     }
 
+    const botId = this.botIdentity.expectedBotId;
     const client = this.ensureClient();
-    const messages = await client.getHistory(this.botIdentity.expectedBotId, limit);
+    const messages = await client.getHistory(botId, limit);
     const events: ChatHistoryMessage[] = [];
 
     for (const msg of messages) {
-      // Strict chat isolation: ignore any message outside @MinoAmin_bot private chat
-      if (msg.chat.id !== this.botIdentity.expectedBotId) {
+      // Strict chat isolation: ignore any message outside the selected bot private chat
+      if (msg.chat.id !== botId) {
         continue;
       }
 
@@ -1314,6 +1844,7 @@ export class MtprotoTransport implements BotTransport {
 
     this.currentUser = null;
     this.botIdentityVerified = false;
+    this.botVerificationState = 'none';
     this.updatesReadiness = 'idle';
     this.updatesStartPromise = null;
     this.reconnectPromise = null;
@@ -1429,7 +1960,12 @@ export class MtprotoTransport implements BotTransport {
         return;
       }
 
-      // Never report "connected" unless bot identity AND updates reception are verified active
+      // Never report "connected" unless a bot is selected, verified, AND updates reception is active
+      if (this.botIdentity.expectedBotId === null && !this.botIdentity.botUsername) {
+        this.setConnectionStatus('disconnected');
+        this.emitHealth();
+        return;
+      }
       if (!this.botIdentityVerified || !this.isUpdatesLoopCurrentlyActive()) {
         void this.reconnectAndSync();
         return;
@@ -1484,7 +2020,10 @@ export class MtprotoTransport implements BotTransport {
     isEdited: boolean,
   ): void {
     // Strict chat isolation
-    if (msg.chat.id !== this.botIdentity.expectedBotId) {
+    if (
+      this.botIdentity.expectedBotId === null ||
+      msg.chat.id !== this.botIdentity.expectedBotId
+    ) {
       return;
     }
 
@@ -1588,10 +2127,21 @@ export class MtprotoTransport implements BotTransport {
     };
     this.currentUser = profile;
 
+    // 0. If no bot is configured yet, allow authenticated session so user can select their bot
+    if (this.botIdentity.expectedBotId === null && !this.botIdentity.botUsername) {
+      this.botIdentityVerified = false;
+      this.botVerificationState = 'none';
+      this.setConnectionStatus('disconnected');
+      this.setAuthState({ kind: 'authenticated', user: profile });
+      this.emitHealth();
+      return;
+    }
+
     // 1. Verify bot identity BEFORE dispatching/accepting updates so no verified message is dropped
     const botCheck = await this.ensureBotVerified();
     if (!botCheck.ok) {
       if (botCheck.errorCode === 'BOT_IDENTITY_MISMATCH') {
+        this.botVerificationState = 'mismatch';
         this.setConnectionStatus('error');
         this.setAuthState({
           kind: 'error',
@@ -1603,6 +2153,7 @@ export class MtprotoTransport implements BotTransport {
         return;
       }
 
+      this.botVerificationState = 'error';
       this.lastReceiveErrorAr = botCheck.errorMessageAr;
       this.setConnectionStatus('error');
       this.setAuthState({ kind: 'authenticated', user: profile });
@@ -1638,32 +2189,44 @@ export class MtprotoTransport implements BotTransport {
         readonly botMismatch?: BotIdentityMismatchInfo;
       }
   > {
-    if (this.botIdentityVerified) {
+    if (this.botIdentityVerified && this.botIdentity.expectedBotId !== null) {
       return { ok: true };
     }
 
+    if (this.botIdentity.expectedBotId === null && !this.botIdentity.botUsername) {
+      this.botVerificationState = 'none';
+      return {
+        ok: false,
+        errorCode: 'BOT_NOT_SELECTED',
+        errorMessageAr: 'يرجى اختيار بوت التعبئة من محادثاتك أو عبر البحث قبل إرسال أي أمر.',
+      };
+    }
+
     const client = this.ensureClient();
+    const lookupTarget = this.botIdentity.botUsername ?? this.botIdentity.expectedBotId!;
+    const label = this.botIdentity.botUsername ?? String(this.botIdentity.expectedBotId);
     try {
-      const peer = await client.getPeer(this.botIdentity.botUsername);
-      if (
-        peer.type !== 'user' ||
-        peer.isBot === false ||
-        !this.verifyBotIdentity(peer.id)
-      ) {
+      const peer = await client.getPeer(lookupTarget);
+      const hasPinnedExpectedId = this.botIdentity.expectedBotId !== null;
+      const idMatches = hasPinnedExpectedId
+        ? this.verifyBotIdentity(peer.id)
+        : peer.id > 0;
+      if (peer.type !== 'user' || peer.isBot !== true || !idMatches) {
         this.botIdentityVerified = false;
-        const { botUsername, expectedBotId } = this.botIdentity;
-        let reasonAr = `فشل التحقق الصارم من المعرف الرقمي للبوت @${botUsername} (المتوقع: ${expectedBotId}، الفعلي من Telegram: ${peer.id}). تم إيقاف المراسلة حمايةً لحسابك.`;
+        this.botVerificationState = 'mismatch';
+        const expectedBotId = this.botIdentity.expectedBotId ?? peer.id;
+        let reasonAr = `فشل التحقق الصارم من المعرف الرقمي للبوت @${label} (المتوقع: ${expectedBotId}، الفعلي من Telegram: ${peer.id}). تم إيقاف المراسلة حمايةً لحسابك.`;
         if (peer.type !== 'user') {
-          reasonAr = `فشل التحقق الصارم من هوية @${botUsername}: الحساب المعاد من Telegram نوعه (${peer.type}) وليس حساب بوت، والمعرف العائد هو (${peer.id}) بدلاً من (${expectedBotId}). تم إيقاف المراسلة حمايةً لحسابك.`;
-        } else if (peer.isBot === false) {
-          reasonAr = `فشل التحقق الصارم من هوية @${botUsername}: الحساب المعاد (${peer.id}) ليس بوت Telegram (isBot = false). تم إيقاف المراسلة حمايةً لحسابك.`;
+          reasonAr = `فشل التحقق الصارم من هوية @${label}: الحساب المعاد من Telegram نوعه (${peer.type}) وليس حساب بوت، والمعرف العائد هو (${peer.id}). تم إيقاف المراسلة حمايةً لحسابك.`;
+        } else if (peer.isBot !== true) {
+          reasonAr = `فشل التحقق الصارم من هوية @${label}: الحساب المعاد (${peer.id}) ليس بوت Telegram (isBot = ${String(peer.isBot ?? false)}). تم إيقاف المراسلة حمايةً لحسابك.`;
         }
         return {
           ok: false,
           errorCode: 'BOT_IDENTITY_MISMATCH',
           errorMessageAr: reasonAr,
           botMismatch: {
-            botUsername,
+            botUsername: label,
             expectedBotId,
             resolvedBotId: peer.id,
             peerType: peer.type,
@@ -1672,24 +2235,32 @@ export class MtprotoTransport implements BotTransport {
           },
         };
       }
+
+      this.botIdentity = {
+        expectedBotId: peer.id,
+        botUsername: peer.username ?? this.botIdentity.botUsername,
+        displayName: peer.displayName?.trim() || this.botIdentity.displayName || label,
+      };
       this.botIdentityVerified = true;
+      this.botVerificationState = 'verified';
       return { ok: true };
     } catch (err) {
       if (isTelegramSessionExpiredError(err)) {
         this.handleSessionExpired();
       }
+      this.botVerificationState = 'error';
       const mapped = mapMtcuteErrorToArabic(err);
       return {
         ok: false,
         errorCode: mapped.code,
-        errorMessageAr:
-          `تعذر التحقق من هوية البوت @${this.botIdentity.botUsername} عبر Telegram حالياً. يرجى المحاولة لاحقاً.`,
+        errorMessageAr: `تعذر التحقق من هوية البوت @${label} عبر Telegram حالياً. يرجى المحاولة لاحقاً.`,
       };
     }
   }
 
   private handleSessionExpired(): void {
     this.botIdentityVerified = false;
+    this.botVerificationState = 'none';
     this.updatesReadiness = 'idle';
     this.setConnectionStatus('session_expired');
     if (this.authState.kind !== 'authenticated') {
@@ -1701,6 +2272,29 @@ export class MtprotoTransport implements BotTransport {
       });
     }
     this.emitHealth();
+  }
+
+  private handleQrTimeout(controller: AbortController): void {
+    if (this.qrAbortController === controller) {
+      this.qrAbortController = null;
+    }
+    this.pendingQr2fa = null;
+    this.resetClientInstance();
+    const mapped = mapMtcuteErrorToArabic('QR_TIMEOUT');
+    this.setAuthState({
+      kind: 'error',
+      code: mapped.code,
+      messageAr: mapped.messageAr,
+    });
+  }
+
+  private resetClientInstance(): void {
+    this.detachClientListeners();
+    if (this.client) {
+      const oldClient = this.client;
+      this.client = null;
+      void oldClient.destroy().catch(() => undefined);
+    }
   }
 
   private cancelPendingQrFlow(): void {

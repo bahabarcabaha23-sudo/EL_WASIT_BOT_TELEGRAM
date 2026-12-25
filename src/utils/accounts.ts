@@ -1,6 +1,9 @@
-import type { AppPreferences, TelegramAccountProfile } from '../storage/indexedDb';
+import type {
+  AppPreferences,
+  SelectedBotProfile,
+  TelegramAccountProfile,
+} from '../storage/indexedDb';
 import {
-  DEFAULT_MINOAMIN_BOT_ID,
   MTPROTO_SESSION_DB_NAME,
   type AppRuntimeConfig,
   type TelegramClientCredentials,
@@ -9,8 +12,9 @@ import {
 export const DEFAULT_PRIMARY_ACCOUNT_ID = 'default';
 
 export interface EffectiveAccountRuntime {
-  readonly botUsername: string;
-  readonly expectedBotId: number;
+  readonly botUsername: string | null;
+  readonly expectedBotId: number | null;
+  readonly selectedBot: SelectedBotProfile | null;
   readonly telegramApiId: number | null;
   readonly hasApiHash: boolean;
   readonly isMtprotoConfigured: boolean;
@@ -43,14 +47,14 @@ export interface GlobalTelegramSettingsInput {
   readonly expectedBotId?: number;
 }
 
-export function sanitizeBotUsername(raw: string | undefined): string | undefined {
+export function sanitizeBotUsername(raw: string | undefined | null): string | undefined {
   if (!raw) return undefined;
   const cleaned = raw.trim().replace(/^@+/, '');
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
-export function parsePositiveIntId(raw: string | number | undefined): number | undefined {
-  if (raw === undefined) return undefined;
+export function parsePositiveIntId(raw: string | number | undefined | null): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
   if (typeof raw === 'number') {
     return Number.isSafeInteger(raw) && raw > 0 ? raw : undefined;
   }
@@ -117,6 +121,13 @@ export function buildStorageDbNameForAccount(accountId: string): string {
   return `${MTPROTO_SESSION_DB_NAME}_${safe}`;
 }
 
+export function buildChatScopeKey(accountId: string, botId: number | null): string {
+  if (botId !== null && Number.isSafeInteger(botId) && botId > 0) {
+    return `${accountId}::bot:${botId}`;
+  }
+  return `${accountId}::no-bot`;
+}
+
 export function resolveEffectiveAccountRuntime(params: {
   readonly preferences: AppPreferences;
   readonly activeAccount: TelegramAccountProfile;
@@ -145,21 +156,30 @@ export function resolveEffectiveAccountRuntime(params: {
     credentialsSource = 'env';
   }
 
+  const selectedBot =
+    activeAccount.selectedBot && activeAccount.selectedBot.isIdentityVerified
+      ? activeAccount.selectedBot
+      : null;
+
   const botUsername =
+    sanitizeBotUsername(selectedBot?.username) ??
     sanitizeBotUsername(activeAccount.botUsername) ??
     sanitizeBotUsername(preferences.defaultBotUsername) ??
-    envConfig.botUsername;
+    sanitizeBotUsername(envConfig.botUsername) ??
+    null;
 
   const expectedBotId =
+    parsePositiveIntId(selectedBot?.id) ??
     parsePositiveIntId(activeAccount.expectedBotId) ??
     parsePositiveIntId(preferences.defaultExpectedBotId) ??
     (!hasExplicitEnvBotId ? parsePositiveIntId(preferences.trustedBotId) : undefined) ??
-    envConfig.expectedBotId ??
-    DEFAULT_MINOAMIN_BOT_ID;
+    parsePositiveIntId(envConfig.expectedBotId) ??
+    null;
 
   return {
     botUsername,
     expectedBotId,
+    selectedBot,
     telegramApiId: credentials?.apiId ?? null,
     hasApiHash: credentials !== null,
     isMtprotoConfigured: credentials !== null,

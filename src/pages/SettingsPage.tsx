@@ -20,14 +20,15 @@ import {
 import { useEffect, useState, type FormEvent } from 'react';
 import { useAppContext } from '../app/AppContext';
 import { PWAInstallButton } from '../components/common/PWAInstallButton';
-import { ConnectionStatusIndicator } from '../components/status/StatusIndicators';
-import { findBlockingUnresolvedOperation } from '../domain/deduplication';
+import {
+  ConnectionStatusIndicator,
+  ModeIndicatorBanner,
+} from '../components/status/StatusIndicators';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import type { TelegramAccountProfile, ThemePreference } from '../storage/indexedDb';
 import type { ConnectionStatus } from '../transport/BotTransport';
 import { FakeTransport, type FakeBotScenario } from '../transport/FakeTransport';
 import { parsePositiveIntId, sanitizeBotUsername } from '../utils/accounts';
-import { DEFAULT_MINOAMIN_BOT_ID } from '../utils/config';
 
 const SCENARIOS: ReadonlyArray<{ readonly id: FakeBotScenario; readonly label: string }> = [
   { id: 'success', label: 'رد نجاح طبيعي (اكتمل الأمر بنجاح)' },
@@ -56,7 +57,6 @@ export function SettingsPage() {
     transport,
     authState,
     connectionStatus,
-    operations,
     preferences,
     accounts,
     activeAccount,
@@ -69,11 +69,15 @@ export function SettingsPage() {
     deleteTelegramAccount,
     saveGlobalTelegramSettings,
     performLogout,
+    selectedBot,
+    hasVerifiedBot,
+    clearSelectedBot,
+    setRoute,
+    setShowUnauthSettings,
   } = useAppContext();
 
   const fakeTransport = transport instanceof FakeTransport ? transport : null;
   const { isInstalled, isInstallable, isIOS } = usePWAInstall();
-  const blockingOp = findBlockingUnresolvedOperation(operations);
 
   // Account management UI state
   const [feedback, setFeedback] = useState<{
@@ -402,6 +406,8 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-6">
+      <ModeIndicatorBanner isSimulated={Boolean(transport.isSimulated)} />
+
       {feedback && (
         <div
           role={feedback.type === 'error' ? 'alert' : 'status'}
@@ -420,16 +426,52 @@ export function SettingsPage() {
         </div>
       )}
 
-      {blockingOp && (
-        <div
-          role="alert"
-          className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 flex items-start gap-3 text-xs text-amber-900 dark:text-amber-200"
-        >
-          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <p className="leading-relaxed">
-            تنبيه: توجد عملية مالية قيد الانتظار أو غير مؤكدة حالياً على الحساب النشط. يُفضل التحقق منها في السجل قبل تبديل أو حذف الحساب.
-          </p>
-        </div>
+      {/* Selected Bot Summary */}
+      {user && (
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-bold">بوت التعبئة المختار لهذا الحساب</h2>
+            {hasVerifiedBot && selectedBot ? (
+              <p className="text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2">
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {selectedBot.displayName}
+                </strong>
+                {selectedBot.username && (
+                  <span dir="ltr" className="ltr-digits font-mono">
+                    @{selectedBot.username}
+                  </span>
+                )}
+                <span aria-hidden="true">·</span>
+                <span className="ltr-digits font-mono">ID: {selectedBot.id}</span>
+              </p>
+            ) : (
+              <p className="text-xs text-amber-700 dark:text-amber-400">
+                لم يتم اختيار بوت تعبئة بعد. اختر بوتاً من محادثاتك أو عبر البحث قبل إرسال أي أمر.
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setShowUnauthSettings(false);
+                setRoute('bot_selection');
+              }}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              {hasVerifiedBot ? 'اختيار / تغيير البوت' : 'اختيار البوت الآن'}
+            </button>
+            {hasVerifiedBot && (
+              <button
+                type="button"
+                onClick={() => void clearSelectedBot()}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-400 text-xs font-medium hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer whitespace-nowrap"
+              >
+                مسح اختيار البوت
+              </button>
+            )}
+          </div>
+        </section>
       )}
 
       {/* Multi-Account Telegram Manager */}
@@ -494,7 +536,7 @@ export function SettingsPage() {
                   dir="ltr"
                   value={newBotUsername}
                   onChange={(e) => setNewBotUsername(e.target.value)}
-                  placeholder={preferences.defaultBotUsername ?? 'MinoAmin_bot'}
+                  placeholder={preferences.defaultBotUsername ?? 'اتركه فارغاً للاختيار بعد الدخول'}
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm ltr-digits"
                 />
               </label>
@@ -509,7 +551,11 @@ export function SettingsPage() {
                   dir="ltr"
                   value={newExpectedBotId}
                   onChange={(e) => setNewExpectedBotId(e.target.value)}
-                  placeholder={String(preferences.defaultExpectedBotId ?? DEFAULT_MINOAMIN_BOT_ID)}
+                  placeholder={
+                    preferences.defaultExpectedBotId
+                      ? String(preferences.defaultExpectedBotId)
+                      : 'اتركه فارغاً للتحقق عند الاختيار'
+                  }
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm ltr-digits"
                 />
               </label>
@@ -587,9 +633,9 @@ export function SettingsPage() {
             const isActive = acc.id === activeAccount.id;
             const isEditing = editingAccountId === acc.id;
             const isConfirmingDelete = confirmDeleteId === acc.id;
-            const effectiveBot = acc.botUsername ?? preferences.defaultBotUsername ?? 'MinoAmin_bot';
+            const effectiveBot = acc.selectedBot?.username ?? acc.botUsername ?? preferences.defaultBotUsername;
             const effectiveBotId =
-              acc.expectedBotId ?? preferences.defaultExpectedBotId ?? DEFAULT_MINOAMIN_BOT_ID;
+              acc.selectedBot?.id ?? acc.expectedBotId ?? preferences.defaultExpectedBotId;
 
             return (
               <div
@@ -637,7 +683,11 @@ export function SettingsPage() {
                       )}
                       <span>·</span>
                       <span className="ltr-digits font-mono">
-                        @{effectiveBot} ({effectiveBotId})
+                        {effectiveBot
+                          ? `@${effectiveBot}${effectiveBotId ? ` (${effectiveBotId})` : ''}`
+                          : effectiveBotId
+                            ? `ID: ${effectiveBotId}`
+                            : 'لم يُختر بوت بعد'}
                       </span>
                     </div>
                   </div>
@@ -740,14 +790,14 @@ export function SettingsPage() {
                           dir="ltr"
                           value={editBotUsername}
                           onChange={(e) => setEditBotUsername(e.target.value)}
-                          placeholder={preferences.defaultBotUsername ?? 'MinoAmin_bot'}
+                          placeholder={preferences.defaultBotUsername ?? 'اتركه فارغاً للاختيار بعد الدخول'}
                           className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm ltr-digits"
                         />
                       </label>
 
                       <label className="block space-y-1">
                         <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                          المعرف الرقمي للبوت BOT_ID (اتركه فارغاً للافتراضي)
+                          المعرف الرقمي للبوت BOT_ID (اختياري)
                         </span>
                         <input
                           type="text"
@@ -755,9 +805,11 @@ export function SettingsPage() {
                           dir="ltr"
                           value={editExpectedBotId}
                           onChange={(e) => setEditExpectedBotId(e.target.value)}
-                          placeholder={String(
-                            preferences.defaultExpectedBotId ?? DEFAULT_MINOAMIN_BOT_ID,
-                          )}
+                          placeholder={
+                            preferences.defaultExpectedBotId
+                              ? String(preferences.defaultExpectedBotId)
+                              : 'اتركه فارغاً للتحقق عند الاختيار'
+                          }
                           className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm ltr-digits"
                         />
                       </label>
@@ -851,12 +903,12 @@ export function SettingsPage() {
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <KeyRound className="h-5 w-5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
-            <h2 className="text-base font-bold">إعدادات اتصال Telegram API والبوت الافتراضية</h2>
+            <h2 className="text-base font-bold">إعدادات اتصال Telegram API (والبوت الافتراضي الاختياري)</h2>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
             أضف أو عدّل <span className="ltr-digits font-mono">API ID</span> و{' '}
             <span className="ltr-digits font-mono">API Hash</span> من{' '}
-            <span className="ltr-digits font-mono">my.telegram.org</span> لتفعيل الاتصال الحقيقي عبر MTProto مباشرة من متصفحك.
+            <span className="ltr-digits font-mono">my.telegram.org</span> لتفعيل الاتصال الحقيقي عبر MTProto مباشرة من متصفحك. إعدادات البوت الافتراضية أدناه اختيارية ومتقدمة ويمكن اختيار البوت من قائمة محادثاتك بعد الدخول.
           </p>
         </div>
 
@@ -918,21 +970,21 @@ export function SettingsPage() {
 
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                اسم مستخدم البوت الافتراضي
+                اسم مستخدم البوت الافتراضي (متقدم — اختياري)
               </span>
               <input
                 type="text"
                 dir="ltr"
                 value={globalBotUsername}
                 onChange={(e) => setGlobalBotUsername(e.target.value)}
-                placeholder="MinoAmin_bot"
+                placeholder="example_bot"
                 className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm ltr-digits"
               />
             </label>
 
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                المعرف الرقمي للبوت (BOT_ID)
+                المعرف الرقمي للبوت BOT_ID (متقدم — اختياري)
               </span>
               <input
                 type="text"
@@ -940,7 +992,7 @@ export function SettingsPage() {
                 dir="ltr"
                 value={globalExpectedBotId}
                 onChange={(e) => setGlobalExpectedBotId(e.target.value)}
-                placeholder={String(DEFAULT_MINOAMIN_BOT_ID)}
+                placeholder="اتركه فارغاً للاختيار والتحقق بعد الدخول"
                 className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm ltr-digits"
               />
             </label>
@@ -995,16 +1047,28 @@ export function SettingsPage() {
           <div className="py-3 flex items-center justify-between gap-4">
             <dt className="text-slate-500 dark:text-slate-400">اتصال Telegram</dt>
             <dd>
-              <ConnectionStatusIndicator status={connectionStatus} />
+              <ConnectionStatusIndicator
+                status={connectionStatus}
+                isSimulated={transport.isSimulated}
+                hasSelectedBot={hasVerifiedBot}
+              />
             </dd>
           </div>
           <div className="py-3 flex items-center justify-between gap-4">
             <dt className="text-slate-500 dark:text-slate-400">البوت المعتمد</dt>
             <dd className="ltr-digits font-semibold">
-              @{botIdentity.botUsername}{' '}
-              <span className="font-mono text-xs text-slate-500">
-                ({runtimeConfig.expectedBotId})
-              </span>
+              {hasVerifiedBot && botIdentity.expectedBotId !== null ? (
+                <>
+                  {botIdentity.botUsername ? `@${botIdentity.botUsername}` : botIdentity.displayName ?? 'بوت مختار'}{' '}
+                  <span className="font-mono text-xs text-slate-500">
+                    ({runtimeConfig.expectedBotId ?? botIdentity.expectedBotId})
+                  </span>
+                </>
+              ) : (
+                <span className="text-amber-700 dark:text-amber-400 font-medium">
+                  لم يُختر بوت بعد
+                </span>
+              )}
             </dd>
           </div>
         </dl>
@@ -1072,11 +1136,11 @@ export function SettingsPage() {
           </p>
         ) : isInstallable || isIOS ? (
           <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-            يمكنك تثبيت «وسيط التعبئة» على الشاشة الرئيسية لتجربة أسرع وتصفح السجل المحلي دون اتصال.
+            يمكنك تثبيت «وسيط التعبئة» على الشاشة الرئيسية لتجربة أسرع وتصفح سجل المحادثة المحلي دون اتصال.
           </p>
         ) : (
           <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-            لتثبيت التطبيق من متصفحك، افتح قائمة المتصفح واختر «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية». يُخزن السجل المحلي وجلسة المتصفح محلياً فقط، وتُمنع العمليات المالية تلقائياً عند انقطاع الإنترنت.
+            لتثبيت التطبيق من متصفحك، افتح قائمة المتصفح واختر «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية». يُخزن سجل المحادثة وجلسة المتصفح محلياً فقط.
           </p>
         )}
       </section>
@@ -1154,8 +1218,7 @@ export function SettingsPage() {
         <div className="space-y-1">
           <p className="text-sm font-bold">تسجيل الخروج وإنهاء الجلسة</p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            الإصدار <span className="ltr-digits">1.0.0</span> — عميل ويب مستقل عبر MTProto لـ{' '}
-            <span className="ltr-digits">@{botIdentity.botUsername}</span>
+            الإصدار <span className="ltr-digits">1.0.0</span> — عميل ويب مستقل عبر MTProto مع اختيار ديناميكي للبوت
           </p>
         </div>
 

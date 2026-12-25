@@ -60,8 +60,8 @@ describe('PWA & Phase 5 security hardening', () => {
       VITE_TELEGRAM_API_HASH: 'hash-value-1234',
     });
     expect(full.isMtprotoConfigured).toBe(true);
-    expect(full.botUsername).toBe('MinoAmin_bot');
-    expect(full.expectedBotId).toBe(7549376493);
+    expect(full.botUsername).toBeNull();
+    expect(full.expectedBotId).toBeNull();
     expect(JSON.stringify(full)).not.toContain('hash-value-1234');
 
     const creds = readTelegramClientCredentials({

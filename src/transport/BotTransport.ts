@@ -20,6 +20,60 @@ export interface BotIdentityMismatchInfo {
   readonly resolvedUsername?: string | null;
 }
 
+export interface BotDialogCandidate {
+  readonly id: number;
+  readonly displayName: string;
+  readonly username?: string;
+  readonly isBot: boolean;
+  readonly isTelegramVerified?: boolean;
+  readonly source: 'dialog' | 'search' | 'manual';
+}
+
+export interface BotSelectionTarget {
+  readonly id?: number;
+  readonly username?: string;
+  readonly expectedBotId?: number;
+  readonly displayName?: string;
+  readonly source?: 'dialog' | 'search' | 'manual' | 'configured';
+}
+
+export type BotSelectionErrorCode =
+  | 'NOT_AUTHENTICATED'
+  | 'BOT_NOT_FOUND'
+  | 'NOT_A_BOT'
+  | 'BOT_IDENTITY_MISMATCH'
+  | 'INVALID_USERNAME'
+  | 'NETWORK_ERROR'
+  | 'UPDATES_START_FAILED';
+
+export type BotSelectionResult =
+  | {
+      readonly ok: true;
+      readonly bot: {
+        readonly id: number;
+        readonly displayName: string;
+        readonly username?: string;
+        readonly isTelegramVerified?: boolean;
+        readonly source: 'dialog' | 'search' | 'manual' | 'configured';
+        readonly verifiedAt: number;
+      };
+    }
+  | {
+      readonly ok: false;
+      readonly errorCode: BotSelectionErrorCode;
+      readonly errorMessageAr: string;
+      readonly botMismatch?: BotIdentityMismatchInfo;
+    };
+
+export interface BotSearchResult {
+  readonly ok: boolean;
+  readonly bots: readonly BotDialogCandidate[];
+  readonly unavailable?: boolean;
+  readonly errorMessageAr?: string;
+}
+
+export type BotVerificationState = 'none' | 'verified' | 'mismatch' | 'error';
+
 export type AuthState =
   | { readonly kind: 'awaiting_consent' }
   | { readonly kind: 'unauthenticated' }
@@ -47,8 +101,9 @@ export type AuthState =
     };
 
 export interface BotIdentityConfig {
-  readonly expectedBotId: number;
-  readonly botUsername: string;
+  readonly expectedBotId: number | null;
+  readonly botUsername: string | null;
+  readonly displayName?: string | null;
 }
 
 export interface UserProfile {
@@ -76,6 +131,7 @@ export interface TransportHealthInfo {
   readonly updatesReadiness: UpdatesReadiness;
   readonly isUpdatesActive: boolean;
   readonly isBotVerified: boolean;
+  readonly botVerificationState?: BotVerificationState;
   readonly lastUpdatesErrorAr?: string;
   readonly lastReceiveErrorAr?: string;
   readonly lastReconnectErrorAr?: string;
@@ -146,6 +202,11 @@ export interface BotTransport {
   getBotIdentity(): BotIdentityConfig;
   setExpectedBotId?(botId: number): void;
   trustResolvedBotId?(botId: number): Promise<void>;
+  listDialogBots?(): Promise<BotSearchResult>;
+  searchTelegramBots?(query: string): Promise<BotSearchResult>;
+  resolveBotByUsername?(username: string): Promise<BotSelectionResult>;
+  selectBot?(target: BotSelectionTarget): Promise<BotSelectionResult>;
+  clearSelectedBot?(): void;
   verifyBotIdentity(resolvedBotId: number): boolean;
   isTrustedBotMessage(event: BotMessageEvent): boolean;
   acceptConsent(): void;

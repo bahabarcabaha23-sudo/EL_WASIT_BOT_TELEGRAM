@@ -1,20 +1,54 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# وسيط التعبئة — عميل ويب شخصي لـ Telegram MTProto
 
-# Run and deploy your AI Studio app
+واجهة ويب مستقلة (React + TypeScript + Vite + `@mtcute/web`) تتيح لكل مستخدم ربط حسابه الشخصي في Telegram مباشرة من متصفحه (QR أو رقم الهاتف + رمز التحقق + التحقق بخطوتين 2FA)، ثم اختيار بوت التعبئة الخاص به من محادثاته أو البحث عنه في Telegram أو إدخال `@username` يدوياً مع التحقق الصارم من هويته الرقمية.
 
-This contains everything you need to run your app locally.
+## التشغيل المحلي
 
-View your app in AI Studio: https://ai.studio/apps/c8f2bb28-85ce-4fb6-b2c9-26629a31b590
+```bash
+npm install
+cp .env.example .env.local
+npm run dev
+```
 
-## Run Locally
+## متغيرات البيئة (`.env.local`) — جميعها اختيارية
 
-**Prerequisites:**  Node.js
+لا تضع أي أسرار خاصة أو ملفات جلسات في المستودع العام. للحصول على `API ID` و `API Hash` الخاصين بك، انتقل إلى [my.telegram.org](https://my.telegram.org):
 
+```env
+VITE_TELEGRAM_API_ID=
+VITE_TELEGRAM_API_HASH=
+# اختياري للتثبيت المسبق فقط؛ عند تركهما فارغين يختار المستخدم البوت بعد تسجيل الدخول
+VITE_TELEGRAM_BOT_USERNAME=
+VITE_TELEGRAM_BOT_ID=
+```
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+يمكن أيضاً إدخال `API ID` و `API Hash` لكل مستخدم أو لكل حساب من صفحة **الإعدادات** مباشرة (تُحفظ محلياً في IndexedDB فقط داخل متصفحه).
+
+## وضع المحاكاة مقابل الاتصال الحقيقي
+
+- **وضع المحاكاة المحلي (`FakeTransport`)**: يعمل تلقائياً عند عدم ضبط `API ID` / `API Hash` أو عند فتح الرابط مع `?sim=1`. لا يتصل بخوادم Telegram ولا يُرسل أي أوامر حقيقية، ويظهر شريط تحذير كهرماني واضح في جميع الصفحات.
+- **اتصال Telegram الحقيقي (`MTProto`)**: يعمل مباشرة من المتصفح عبر `@mtcute/web` عند توفير `API ID` و `API Hash`، دون أي خادم وسيط أو قاعدة بيانات مركزية.
+
+## اختيار البوت والتحقق من الهوية
+
+1. بعد تسجيل الدخول، ينقلك التطبيق تلقائياً إلى صفحة **اختيار البوت**.
+2. اختر البوت من:
+   - **بوتات محادثاتك**: يجلب البوتات فقط (`isBot = true`) من محادثاتك في Telegram.
+   - **بحث في Telegram**: عبر `contacts.search` مع تصفية البوتات فقط.
+   - **إدخال `@username` يدوياً**: مع خيار تثبيت المعرف الرقمي `BOT_ID` وإرشادات بدء محادثة (`Start`) داخل تطبيق Telegram عند عدم ظهور البوت.
+3. لا يعتمد التطبيق على الاسم الظاهر وحده؛ يتحقق من أن المحادثة بوت حقيقي ويطابق معرف Telegram الرقمي الفعلي قبل اعتماد البوت أو إرسال أي أمر.
+4. تُعزل سجلات المحادثة لكل `(حساب، بوت)` عبر `buildChatScopeKey` حتى لا تختلط الرسائل عند تبديل البوت أو الحساب.
+
+## الحماية والخصوصية والعمليات المالية
+
+- **جلسات محلية خاصة بالمستخدم**: تُخزن جلسات MTProto واختيار البوت محلياً في IndexedDB ولا تُشارك أو تُرسل إلى أي خادم مركزي.
+- **تسجيل خروج آمن**: يحاول إلغاء الجلسة عن بُعد في خوادم Telegram ثم يمسح الجلسة المحلية وسجل المحادثات والعمليات المعلقة للحساب النشط، ويعرض بوضوح نتيجة الإلغاء (مع خطوات الإلغاء اليدوي من `Devices / Active Sessions` عند تعذر الوصول للشبكة).
+- **حماية العمليات المالية**: التحقق من المدخلات (أرقام 05/06/07 والمبالغ 50–50,000 دج)، شاشة مراجعة وتأكيد تعرض البوت المتحقق منه، التحذير من التكرار خلال 5 دقائق مع إقرار صريح، وتعليق الطلبات المالية الجديدة أثناء وجود عملية غير محسومة.
+
+## الاختبارات والفحص
+
+```bash
+npx vitest run --no-file-parallelism
+npx tsc --noEmit
+npm run build
+```

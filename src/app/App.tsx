@@ -5,11 +5,9 @@ import { PWAInstallButton } from '../components/common/PWAInstallButton';
 import { AppShell, BrandMark } from '../components/layout/AppShell';
 import { StateNoticePanel } from '../components/status/StatusIndicators';
 import { BotMirrorPage } from '../pages/BotMirrorPage';
+import { BotSelectionPage } from '../pages/BotSelectionPage';
 import { DashboardPage } from '../pages/DashboardPage';
-import { InternetCardsPage } from '../pages/InternetCardsPage';
 import { LoginPage } from '../pages/LoginPage';
-import { OperationsHistoryPage } from '../pages/OperationsHistoryPage';
-import { RechargePage } from '../pages/RechargePage';
 import { SettingsPage } from '../pages/SettingsPage';
 
 function UnauthenticatedSettingsShell() {
@@ -65,7 +63,7 @@ function AppRouter() {
           <StateNoticePanel
             variant="loading"
             title="جارٍ تهيئة التطبيق"
-            description="يتم استرجاع التفضيلات وسجل العمليات المحلي من المتصفح..."
+            description="يتم استرجاع التفضيلات وسجل محادثة البوت المحلي من المتصفح..."
           />
         </div>
       </main>
@@ -82,10 +80,8 @@ function AppRouter() {
   return (
     <AppShell>
       {route === 'dashboard' && <DashboardPage />}
-      {route === 'recharge' && <RechargePage />}
-      {route === 'internet_cards' && <InternetCardsPage />}
+      {route === 'bot_selection' && <BotSelectionPage />}
       {route === 'bot_mirror' && <BotMirrorPage />}
-      {route === 'history' && <OperationsHistoryPage />}
       {route === 'settings' && <SettingsPage />}
     </AppShell>
   );

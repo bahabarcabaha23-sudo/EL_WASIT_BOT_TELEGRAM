@@ -5,82 +5,22 @@ import {
   Loader2,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   WifiOff,
   XCircle,
 } from 'lucide-react';
-import type { OperationStatus } from '../../domain/types';
 import type { ConnectionStatus, TransportHealthInfo } from '../../transport/BotTransport';
-
-export function OperationStatusBadge({ status }: { readonly status: OperationStatus }) {
-  switch (status) {
-    case 'success':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>ناجحة</span>
-        </span>
-      );
-    case 'failed':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-400">
-          <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>فاشلة</span>
-        </span>
-      );
-    case 'uncertain':
-    case 'send_attempted_unknown':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
-          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>غير مؤكدة</span>
-        </span>
-      );
-    case 'sending':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-400">
-          <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
-          <span>جارٍ الإرسال</span>
-        </span>
-      );
-    case 'awaiting':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-700 dark:text-sky-400">
-          <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>بانتظار رد البوت</span>
-        </span>
-      );
-    case 'confirming':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-          <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>بانتظار التأكيد</span>
-        </span>
-      );
-    case 'cancelled_before_send':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400">
-          <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>ملغاة قبل الإرسال</span>
-        </span>
-      );
-    case 'draft':
-      return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400">
-          <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>مسودة</span>
-        </span>
-      );
-  }
-}
 
 export function ConnectionStatusIndicator({
   status,
   isSimulated,
   health,
+  hasSelectedBot = true,
 }: {
   readonly status: ConnectionStatus;
   readonly isSimulated?: boolean;
   readonly health?: TransportHealthInfo;
+  readonly hasSelectedBot?: boolean;
 }) {
   const errorDetail =
     health?.lastUpdatesErrorAr ?? health?.lastReceiveErrorAr ?? health?.lastReconnectErrorAr;
@@ -148,10 +88,48 @@ export function ConnectionStatusIndicator({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap shrink-0">
           <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>غير متصل</span>
+          <span>{hasSelectedBot ? 'غير متصل' : 'لم يُختر بوت بعد'}</span>
         </span>
       );
   }
+}
+
+export function ModeIndicatorBanner({
+  isSimulated,
+}: {
+  readonly isSimulated: boolean;
+}) {
+  if (isSimulated) {
+    return (
+      <div
+        role="status"
+        className="rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/35 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-200"
+      >
+        <div className="flex items-center gap-2 font-semibold">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+          <span>وضع المحاكاة المحلي نشط (FakeTransport)</span>
+        </div>
+        <span className="text-[11px] text-amber-800 dark:text-amber-300">
+          لا يتصل بحسابك الحقيقي ولا يُرسل أوامر فعلية إلى Telegram.
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role="status"
+      className="rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/25 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 dark:text-emerald-200"
+    >
+      <div className="flex items-center gap-2 font-semibold">
+        <ShieldCheck className="h-4 w-4 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+        <span>اتصال Telegram الحقيقي (MTProto مباشر من متصفحك)</span>
+      </div>
+      <span className="text-[11px] text-emerald-800 dark:text-emerald-300">
+        جلستك وبياناتك محفوظة محلياً على جهازك فقط.
+      </span>
+    </div>
+  );
 }
 
 export function StateNoticePanel({

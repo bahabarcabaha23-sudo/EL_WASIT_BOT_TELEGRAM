@@ -93,6 +93,35 @@ function hasMessageContentChanged(
   );
 }
 
+export type BalanceInquiryStatus =
+  | 'success'
+  | 'unrecognized_reply'
+  | 'rejected_or_error'
+  | 'no_reply_timeout'
+  | 'send_failed';
+
+export type BalanceInquiryResult =
+  | {
+      readonly ok: true;
+      readonly status: 'success';
+      readonly balance: number;
+      readonly rawText: string;
+      readonly receivedAt: number;
+    }
+  | {
+      readonly ok: false;
+      readonly status: Exclude<BalanceInquiryStatus, 'success'>;
+      readonly errorMessageAr: string;
+      readonly rawText?: string;
+    };
+
+export const DEFAULT_CLOCK_SKEW_TOLERANCE_MS = 2 * 60 * 60 * 1000;
+
+export function normalizeEpochMs(timestamp: number): number {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;
+  return timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
+}
+
 export class BotChatManager {
   private readonly transport: BotTransport;
   private readonly protocol: BotProtocolAdapter;
@@ -117,7 +146,6 @@ export class BotChatManager {
   private readonly incomingBotMessageListeners = new Set<IncomingBotMessageListener>();
 
   private chatViewOpenCount = 0;
-  private hasActiveFinancialAwaiting = false;
   private hadDisconnectSinceLastSync = false;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private consecutivePollCount = 0;
@@ -223,43 +251,17 @@ export class BotChatManager {
     this.notifyState();
   }
 
-  setHasActiveFinancialAwaiting(active: boolean): void {
-    if (this.hasActiveFinancialAwaiting === active) return;
-    this.hasActiveFinancialAwaiting = active;
-    if (active) {
-      this.consecutivePollCount = 0;
-    }
-    this.evaluatePolling();
-  }
-
-  async linkMessageToOperation(messageId: number, operationId: string): Promise<void> {
-    const idx = this.messages.findIndex((m) => m.messageId === messageId);
-    if (idx < 0) return;
-    const existing = this.messages[idx]!;
-    if (existing.linkedOperationId === operationId) return;
-
-    const updated: BotChatMessage = {
-      ...existing,
-      linkedOperationId: operationId,
-    };
-    this.messages = [
-      ...this.messages.slice(0, idx),
-      updated,
-      ...this.messages.slice(idx + 1),
-    ];
-    await this.persistMessage(updated);
-    this.notifyState();
-  }
-
   async recordOutgoingSend(params: {
     readonly messageId: number;
     readonly text: string;
     readonly timestamp: number;
     readonly clientRequestId?: string;
     readonly replyToMessageId?: number;
-    readonly linkedOperationId?: string;
   }): Promise<BotChatMessage> {
     const botId = this.transport.getBotIdentity().expectedBotId;
+    if (botId === null) {
+      throw new Error('Cannot record outgoing message without a selected bot ID.');
+    }
     const userId = this.transport.getCurrentUser()?.id ?? 0;
 
     if (this.activeReplyKeyboard?.oneTime) {
@@ -277,13 +279,199 @@ export class BotChatManager {
       replyToMessageId: params.replyToMessageId,
       timestamp: params.timestamp,
       isEdited: false,
-      linkedOperationId: params.linkedOperationId,
       source: 'local_send',
     };
 
     await this.upsertChatMessage(msg);
     this.notifyState();
     return msg;
+  }
+
+  async requestBalance(timeoutMs = 15_000): Promise<BalanceInquiryResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        status: 'send_failed',
+        errorMessageAr: 'تم إغلاق مدير المحادثة.',
+      };
+    }
+
+    if (this.transport.getBotIdentity().expectedBotId === null) {
+      return {
+        ok: false,
+        status: 'send_failed',
+        errorMessageAr: 'يرجى اختيار بوت التعبئة والتحقق من هويته أولاً قبل طلب الرصيد.',
+      };
+    }
+
+    if (this.transport.getConnectionStatus() !== 'connected') {
+      return {
+        ok: false,
+        status: 'send_failed',
+        errorMessageAr: 'الاتصال بالبوت غير نشط حالياً. تعذر إرسال طلب الرصيد.',
+      };
+    }
+
+    const clientRequestId = `bal-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const commandText = this.protocol.buildBalanceCommand();
+    const sendStartedAt = Date.now();
+    let targetOutgoingId: number | undefined;
+
+    const bufferedEvents: Array<{
+      readonly event: BotMessageEvent;
+      readonly parsed: ParsedBotReply;
+    }> = [];
+    let resolved = false;
+    let resolveBalance!: (res: BalanceInquiryResult) => void;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let midPollHandle: ReturnType<typeof setTimeout> | null = null;
+
+    const resultPromise = new Promise<BalanceInquiryResult>((resolve) => {
+      resolveBalance = resolve;
+    });
+
+    const cleanup = (unsub?: () => void) => {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+      if (midPollHandle) {
+        clearTimeout(midPollHandle);
+        midPollHandle = null;
+      }
+      unsub?.();
+    };
+
+    const tryMatchEvent = (
+      event: BotMessageEvent,
+      parsed: ParsedBotReply,
+    ): BalanceInquiryResult | null => {
+      if (targetOutgoingId === undefined) {
+        return null;
+      }
+
+      const isDirectReply = event.replyToMessageId === targetOutgoingId;
+      const eventTimeMs = normalizeEpochMs(event.timestamp);
+      const isAfterSendById = event.messageId > targetOutgoingId;
+      const isWithinClockTolerance =
+        eventTimeMs >= normalizeEpochMs(sendStartedAt) - DEFAULT_CLOCK_SKEW_TOLERANCE_MS;
+      const isUnthreadedCandidate =
+        event.replyToMessageId === undefined && (isAfterSendById || isWithinClockTolerance);
+
+      if (!isDirectReply && !isUnthreadedCandidate) {
+        return null;
+      }
+
+      if (
+        !isDirectReply &&
+        parsed.outcome !== 'balance_info' &&
+        (parsed.botOrderId !== undefined ||
+          parsed.extractedPhone !== undefined ||
+          parsed.extractedAmount !== undefined)
+      ) {
+        return null;
+      }
+
+      if (parsed.outcome === 'balance_info' && parsed.extractedBalance !== undefined) {
+        return {
+          ok: true,
+          status: 'success',
+          balance: parsed.extractedBalance,
+          rawText: parsed.rawText,
+          receivedAt: eventTimeMs || Date.now(),
+        };
+      }
+
+      if (
+        parsed.outcome === 'unregistered' ||
+        parsed.outcome === 'pending_registration' ||
+        parsed.outcome === 'failed'
+      ) {
+        return {
+          ok: false,
+          status: 'rejected_or_error',
+          rawText: parsed.rawText,
+          errorMessageAr: parsed.summaryAr,
+        };
+      }
+
+      return {
+        ok: false,
+        status: 'unrecognized_reply',
+        rawText: parsed.rawText,
+        errorMessageAr:
+          'وصل رد من البوت عند طلب الرصيد لكن صيغته غير معروفة للمحلل. راجع النص الأصلي أدناه.',
+      };
+    };
+
+    const unsubIncoming = this.subscribeIncomingBotMessages((event, _msg, parsed) => {
+      if (resolved) return;
+      if (targetOutgoingId === undefined) {
+        bufferedEvents.push({ event, parsed });
+        return;
+      }
+      const matched = tryMatchEvent(event, parsed);
+      if (matched) {
+        resolved = true;
+        cleanup(unsubIncoming);
+        resolveBalance(matched);
+      }
+    });
+
+    const sendRes = await this.transport.sendCommand({
+      clientRequestId,
+      text: commandText,
+      createdAt: sendStartedAt,
+    });
+
+    if (!sendRes.sent) {
+      resolved = true;
+      cleanup(unsubIncoming);
+      return {
+        ok: false,
+        status: 'send_failed',
+        errorMessageAr: sendRes.errorMessageAr,
+      };
+    }
+
+    targetOutgoingId = sendRes.messageId;
+    await this.recordOutgoingSend({
+      messageId: sendRes.messageId,
+      text: commandText,
+      timestamp: sendRes.timestamp,
+      clientRequestId,
+    });
+
+    for (const item of bufferedEvents) {
+      if (resolved) break;
+      const matched = tryMatchEvent(item.event, item.parsed);
+      if (matched) {
+        resolved = true;
+        cleanup(unsubIncoming);
+        return matched;
+      }
+    }
+
+    timeoutHandle = setTimeout(() => {
+      if (resolved) return;
+      resolved = true;
+      cleanup(unsubIncoming);
+      resolveBalance({
+        ok: false,
+        status: 'no_reply_timeout',
+        errorMessageAr: 'انتهت مهلة انتظار رد البوت على طلب الرصيد دون وصول أي رد.',
+      });
+    }, timeoutMs);
+
+    if (timeoutMs >= 300) {
+      midPollHandle = setTimeout(() => {
+        if (!resolved && this.transport.getConnectionStatus() === 'connected') {
+          void this.syncHistory({ reason: 'poll', limit: 20, force: true });
+        }
+      }, Math.max(150, Math.floor(timeoutMs * 0.55)));
+    }
+
+    return resultPromise;
   }
 
   async sendChatText(
@@ -297,6 +485,15 @@ export class BotChatManager {
         uncertain: false,
         errorCode: 'EMPTY_MESSAGE',
         errorMessageAr: 'لا يمكن إرسال رسالة فارغة.',
+      };
+    }
+
+    if (this.transport.getBotIdentity().expectedBotId === null) {
+      return {
+        sent: false,
+        uncertain: false,
+        errorCode: 'BOT_NOT_SELECTED',
+        errorMessageAr: 'يرجى اختيار بوت التعبئة والتحقق من هويته أولاً قبل إرسال أي أمر.',
       };
     }
 
@@ -532,7 +729,6 @@ export class BotChatManager {
   private async handleLiveBotMessage(event: BotMessageEvent): Promise<void> {
     if (this.disposed) return;
 
-    const prevMaxMsgId = this.getMaxKnownMessageId();
     const result = await this.ingestIncomingBotEvent(event, 'live_update');
 
     if (result.accepted) {
@@ -540,12 +736,8 @@ export class BotChatManager {
       const missingReplyParent =
         event.replyToMessageId !== undefined &&
         !this.messages.some((m) => m.messageId === event.replyToMessageId);
-      const idGapWhileAwaiting =
-        this.hasActiveFinancialAwaiting &&
-        prevMaxMsgId !== null &&
-        event.messageId > prevMaxMsgId + 1;
 
-      if (missingReplyParent || idGapWhileAwaiting) {
+      if (missingReplyParent) {
         void this.syncHistory({ reason: 'gap', limit: 30 });
       }
     }
@@ -572,11 +764,7 @@ export class BotChatManager {
     }
 
     if (status === 'connected') {
-      if (
-        this.hadDisconnectSinceLastSync ||
-        this.chatViewOpenCount > 0 ||
-        this.hasActiveFinancialAwaiting
-      ) {
+      if (this.hadDisconnectSinceLastSync || this.chatViewOpenCount > 0) {
         this.hadDisconnectSinceLastSync = false;
         this.consecutivePollCount = 0;
         await this.syncHistory({ reason: 'reconnect', limit: 50, force: true });
@@ -587,7 +775,7 @@ export class BotChatManager {
 
   private async ingestOutgoingHistoryItem(item: ChatHistoryMessage): Promise<void> {
     const botId = this.transport.getBotIdentity().expectedBotId;
-    if (item.chatId !== botId) {
+    if (botId === null || item.chatId !== botId) {
       return;
     }
     const currentUser = this.transport.getCurrentUser();
@@ -608,7 +796,6 @@ export class BotChatManager {
       timestamp: existing?.timestamp ?? item.timestamp,
       editedAt: item.isEdited ? item.timestamp : existing?.editedAt,
       isEdited: Boolean(existing?.isEdited || item.isEdited),
-      linkedOperationId: existing?.linkedOperationId,
       source: existing?.source ?? 'history_sync',
     };
 
@@ -667,7 +854,6 @@ export class BotChatManager {
           (existing && existing.text !== parsed.rawText),
       ),
       parseOutcome: parsed.outcome,
-      linkedOperationId: existing?.linkedOperationId,
       source: existing && source === 'history_sync' ? existing.source : source,
     };
 
@@ -701,7 +887,7 @@ export class BotChatManager {
     this.notifyState();
 
     // Dispatch EVERY verified incoming/edited bot message (including outcome === 'unknown')
-    // to downstream consumers such as OperationManager.
+    // to registered subscribers such as /balance listeners.
     for (const listener of this.incomingBotMessageListeners) {
       try {
         await listener(event, candidate, parsed);
@@ -719,11 +905,7 @@ export class BotChatManager {
     const idx = this.messages.findIndex((m) => m.key === nextMsg.key);
     if (idx >= 0) {
       const existing = this.messages[idx]!;
-      if (
-        !hasMessageContentChanged(existing, nextMsg) &&
-        existing.linkedOperationId === nextMsg.linkedOperationId &&
-        existing.isEdited === nextMsg.isEdited
-      ) {
+      if (!hasMessageContentChanged(existing, nextMsg) && existing.isEdited === nextMsg.isEdited) {
         return false;
       }
       this.messages = [
@@ -769,20 +951,10 @@ export class BotChatManager {
     this.activeReplyKeyboard = active;
   }
 
-  private getMaxKnownMessageId(): number | null {
-    let maxId: number | null = null;
-    for (const msg of this.messages) {
-      if (msg.messageId !== undefined && (maxId === null || msg.messageId > maxId)) {
-        maxId = msg.messageId;
-      }
-    }
-    return maxId;
-  }
-
   private evaluatePolling(): void {
     const shouldPoll =
       !this.disposed &&
-      (this.chatViewOpenCount > 0 || this.hasActiveFinancialAwaiting) &&
+      this.chatViewOpenCount > 0 &&
       this.transport.getConnectionStatus() === 'connected' &&
       this.consecutivePollCount < this.maxConsecutivePolls;
 
@@ -791,7 +963,7 @@ export class BotChatManager {
         if (
           this.disposed ||
           this.transport.getConnectionStatus() !== 'connected' ||
-          (this.chatViewOpenCount === 0 && !this.hasActiveFinancialAwaiting) ||
+          this.chatViewOpenCount === 0 ||
           this.consecutivePollCount >= this.maxConsecutivePolls
         ) {
           this.stopPolling();
